@@ -1,0 +1,22 @@
+[package]
+name = "image_viewer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+directories = "6.0.0"
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+egui = "0.38.1"
+image = "0.25.10"
+natord = "1.0.9"
+notify = "9.0.0"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+walkdir = "3.1.1"
+zenavif = { version = "0.2.0", default-features = false }
+zenpixels = "0.6.0"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56.0"
