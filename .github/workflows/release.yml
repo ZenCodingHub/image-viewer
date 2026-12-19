@@ -102,7 +102,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: image-viewer-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist/${{ matrix.binary }}
+          path: dist/image_viewer_${{ matrix.suffix }}${{ matrix.platform == 'windows' && '.exe' || '' }}
           if-no-files-found: error
           retention-days: 1
 
