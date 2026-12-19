@@ -1748,6 +1748,8 @@ dependencies = [
  "winreg",
  "zenavif",
  "zenpixels",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

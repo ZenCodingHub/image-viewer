@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use image::GenericImageView;
+use image::{GenericImageView, ImageDecoder};
 
 const WORKERS: usize = 2;
 const QUEUE_SIZE: usize = 32;
@@ -32,6 +32,65 @@ struct Job {
     key: Key,
     generation: u64,
     max_side: u32,
+    priority: Priority,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Priority {
+    class: u8,
+    distance: std::cmp::Reverse<usize>,
+}
+
+impl Priority {
+    pub fn new(class: u8, distance: usize) -> Self {
+        Self {
+            class,
+            distance: std::cmp::Reverse(distance),
+        }
+    }
+}
+
+#[derive(Default)]
+struct JobQueue {
+    pending: HashMap<Key, Job>,
+    closed: bool,
+}
+
+impl JobQueue {
+    fn push(&mut self, job: Job) -> Option<Key> {
+        if let Some(old) = self.pending.get_mut(&job.key) {
+            old.priority = old.priority.max(job.priority);
+            return None;
+        }
+        let mut removed = None;
+        if self.pending.len() >= QUEUE_SIZE {
+            let Some((key, priority)) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, job)| job.priority)
+                .map(|(key, job)| (key.clone(), job.priority))
+            else {
+                return Some(job.key);
+            };
+            if priority >= job.priority {
+                return Some(job.key);
+            }
+            self.pending.remove(&key);
+            removed = Some(key);
+        }
+        self.pending.insert(job.key.clone(), job);
+        removed
+    }
+
+    fn pop(&mut self) -> Option<Job> {
+        let key = self
+            .pending
+            .iter()
+            .max_by_key(|(_, job)| job.priority)?
+            .0
+            .clone();
+        self.pending.remove(&key)
+    }
 }
 
 struct Decoded {
@@ -71,7 +130,7 @@ pub struct CachedTile {
 }
 
 pub struct ImageCache {
-    jobs: mpsc::SyncSender<Job>,
+    jobs: Arc<(Mutex<JobQueue>, Condvar)>,
     results: mpsc::Receiver<Finished>,
     generation: Arc<AtomicU64>,
     pending: HashSet<Key>,
@@ -80,27 +139,38 @@ pub struct ImageCache {
     uploads: VecDeque<Upload>,
     clock: u64,
     max_texture_side: u32,
+    selection: Option<PathBuf>,
+    thumb_count: usize,
+    thumb_bytes: usize,
+    full_count: usize,
+    full_bytes: usize,
+    workers_stopped: bool,
 }
 
 impl ImageCache {
     pub fn new(ctx: &Context) -> Self {
-        let (jobs, receiver) = mpsc::sync_channel::<Job>(QUEUE_SIZE);
-        let receiver = Arc::new(Mutex::new(receiver));
+        let jobs = Arc::new((Mutex::new(JobQueue::default()), Condvar::new()));
         let (sender, results) = mpsc::sync_channel::<Finished>(WORKERS);
         let generation = Arc::new(AtomicU64::new(0));
         for _ in 0..WORKERS {
-            let receiver = Arc::clone(&receiver);
+            let receiver = Arc::clone(&jobs);
             let sender = sender.clone();
             let generation = Arc::clone(&generation);
             let ctx = ctx.clone();
             thread::spawn(move || {
                 loop {
-                    let job = match receiver.lock() {
-                        Ok(receiver) => match receiver.recv() {
-                            Ok(job) => job,
-                            Err(_) => break,
-                        },
-                        Err(_) => break,
+                    let job = {
+                        let (lock, ready) = &*receiver;
+                        let mut queue = lock.lock().expect("image queue poisoned");
+                        loop {
+                            if queue.closed {
+                                return;
+                            }
+                            if let Some(job) = queue.pop() {
+                                break job;
+                            }
+                            queue = ready.wait(queue).expect("image queue poisoned");
+                        }
                     };
                     if generation.load(Ordering::Relaxed) != job.generation {
                         continue;
@@ -126,15 +196,44 @@ impl ImageCache {
             uploads: VecDeque::new(),
             clock: 0,
             max_texture_side: 2048,
+            selection: None,
+            thumb_count: 0,
+            thumb_bytes: 0,
+            full_count: 0,
+            full_bytes: 0,
+            workers_stopped: false,
         }
     }
 
     pub fn clear(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.jobs
+            .0
+            .lock()
+            .expect("image queue poisoned")
+            .pending
+            .clear();
         self.pending.clear();
         self.images.clear();
         self.errors.clear();
         self.uploads.clear();
+        self.selection = None;
+        self.thumb_count = 0;
+        self.thumb_bytes = 0;
+        self.full_count = 0;
+        self.full_bytes = 0;
+    }
+
+    pub fn set_selection(&mut self, path: Option<&Path>) {
+        if self.selection.as_deref() == path {
+            return;
+        }
+        self.selection = path.map(Path::to_owned);
+        let mut queue = self.jobs.0.lock().expect("image queue poisoned");
+        for key in queue.pending.keys() {
+            self.pending.remove(key);
+        }
+        queue.pending.clear();
     }
 
     pub fn poll(&mut self, ctx: &Context) {
@@ -144,8 +243,25 @@ impl ImageCache {
             self.max_texture_side = max_side;
         }
         while self.uploads.len() < WORKERS {
-            let Ok(finished) = self.results.try_recv() else {
-                break;
+            let finished = match self.results.try_recv() {
+                Ok(finished) => finished,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if !self.workers_stopped {
+                        tracing::error!("image workers stopped unexpectedly");
+                        self.workers_stopped = true;
+                        for key in self.pending.drain() {
+                            self.errors.insert(key, "Image workers stopped".into());
+                        }
+                        self.jobs
+                            .0
+                            .lock()
+                            .expect("image queue poisoned")
+                            .pending
+                            .clear();
+                    }
+                    break;
+                }
             };
             if finished.job.generation != self.generation.load(Ordering::Relaxed) {
                 continue;
@@ -164,6 +280,10 @@ impl ImageCache {
                             used: self.clock,
                         },
                     );
+                    match key.kind {
+                        Kind::Thumbnail => self.thumb_count += 1,
+                        Kind::Full => self.full_count += 1,
+                    }
                     self.evict(key.kind, &key);
                     self.uploads.push_back(Upload {
                         key,
@@ -211,6 +331,10 @@ impl ImageCache {
                     size: tile.size,
                 });
             }
+            match upload.key.kind {
+                Kind::Thumbnail => self.thumb_bytes += bytes,
+                Kind::Full => self.full_bytes += bytes,
+            }
             uploaded += bytes;
             self.evict(upload.key.kind, &upload.key);
             if upload.tiles.is_empty() {
@@ -230,25 +354,35 @@ impl ImageCache {
             Kind::Full => (FULL_LIMIT, FULL_BYTES),
         };
         loop {
-            let mut count = 0;
-            let mut bytes = 0;
-            let mut oldest: Option<(Key, u64)> = None;
-            for (key, image) in &self.images {
-                if key.kind == kind {
-                    count += 1;
-                    bytes += image.bytes;
-                    if key != protected
-                        && oldest.as_ref().is_none_or(|(_, used)| image.used < *used)
-                    {
-                        oldest = Some((key.clone(), image.used));
-                    }
-                }
-            }
+            let (count, bytes) = match kind {
+                Kind::Thumbnail => (self.thumb_count, self.thumb_bytes),
+                Kind::Full => (self.full_count, self.full_bytes),
+            };
             if count <= max_count && bytes <= max_bytes {
                 break;
             }
+            let mut oldest: Option<(Key, u64)> = None;
+            for (key, image) in &self.images {
+                if key.kind == kind
+                    && key != protected
+                    && oldest.as_ref().is_none_or(|(_, used)| image.used < *used)
+                {
+                    oldest = Some((key.clone(), image.used));
+                }
+            }
             if let Some((key, _)) = oldest {
-                self.images.remove(&key);
+                if let Some(image) = self.images.remove(&key) {
+                    match kind {
+                        Kind::Thumbnail => {
+                            self.thumb_count -= 1;
+                            self.thumb_bytes -= image.bytes;
+                        }
+                        Kind::Full => {
+                            self.full_count -= 1;
+                            self.full_bytes -= image.bytes;
+                        }
+                    }
+                }
             } else {
                 break;
             }
@@ -256,6 +390,15 @@ impl ImageCache {
     }
 
     pub fn get(&mut self, path: &Path, kind: Kind) -> Option<&CachedImage> {
+        self.get_with_priority(path, kind, Priority::new(2, 0))
+    }
+
+    pub fn get_with_priority(
+        &mut self,
+        path: &Path,
+        kind: Kind,
+        priority: Priority,
+    ) -> Option<&CachedImage> {
         let key = Key {
             path: path.to_owned(),
             kind,
@@ -263,21 +406,32 @@ impl ImageCache {
         self.clock = self.clock.wrapping_add(1);
         if let Some(image) = self.images.get_mut(&key) {
             image.used = self.clock;
-        } else if !self.pending.contains(&key) && !self.errors.contains_key(&key) {
+        } else if !self.errors.contains_key(&key) {
+            if self.workers_stopped {
+                self.errors
+                    .insert(key.clone(), "Image workers stopped".into());
+                return None;
+            }
+            let mut queue = self.jobs.0.lock().expect("image queue poisoned");
+            if self.pending.contains(&key) {
+                if let Some(job) = queue.pending.get_mut(&key) {
+                    job.priority = job.priority.max(priority);
+                }
+                return None;
+            }
             let job = Job {
                 key: key.clone(),
                 generation: self.generation.load(Ordering::Relaxed),
                 max_side: self.max_texture_side,
+                priority,
             };
-            match self.jobs.try_send(job) {
-                Ok(()) => {
-                    self.pending.insert(key.clone());
-                }
-                Err(mpsc::TrySendError::Full(_)) => {}
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    self.errors
-                        .insert(key.clone(), "Image workers stopped".into());
-                }
+            let removed = queue.push(job);
+            if let Some(removed) = &removed {
+                self.pending.remove(removed);
+            }
+            if removed.as_ref() != Some(&key) {
+                self.pending.insert(key.clone());
+                self.jobs.1.notify_one();
             }
         }
         self.images.get(&key)
@@ -293,13 +447,21 @@ impl ImageCache {
     }
 }
 
+impl Drop for ImageCache {
+    fn drop(&mut self) {
+        let mut queue = self.jobs.0.lock().expect("image queue poisoned");
+        queue.closed = true;
+        self.jobs.1.notify_all();
+    }
+}
+
 fn decode(path: &Path, kind: Kind, max_side: u32) -> Result<Decoded, String> {
-    let image = load_image(path, kind)?;
-    let (width, height) = image.dimensions();
+    let (image, [width, height]) = load_image(path, kind, max_side)?;
+    let (sample_width, sample_height) = image.dimensions();
     let image = match kind {
         Kind::Thumbnail => {
             let limit = 256.min(max_side);
-            if width > limit || height > limit {
+            if sample_width > limit || sample_height > limit {
                 image.thumbnail(limit, limit)
             } else {
                 image
@@ -311,6 +473,21 @@ fn decode(path: &Path, kind: Kind, max_side: u32) -> Result<Decoded, String> {
     let sample_size = [rgba.width(), rgba.height()];
     let side = max_side.clamp(1, 1024);
     let mut tiles = VecDeque::new();
+    if rgba.width() <= side && rgba.height() <= side {
+        tiles.push_back(DecodedTile {
+            pixels: ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            ),
+            origin: [0, 0],
+            size: sample_size,
+        });
+        return Ok(Decoded {
+            tiles,
+            original_size: [width, height],
+            sample_size,
+        });
+    }
     for y in (0..rgba.height()).step_by(side as usize) {
         for x in (0..rgba.width()).step_by(side as usize) {
             let tile_width = side.min(rgba.width() - x);
@@ -338,10 +515,14 @@ fn decode(path: &Path, kind: Kind, max_side: u32) -> Result<Decoded, String> {
 }
 
 pub fn decode_clipboard_image(path: &Path) -> Result<image::RgbaImage, String> {
-    load_image(path, Kind::Full).map(image::DynamicImage::into_rgba8)
+    load_image(path, Kind::Full, 256).map(|(image, _)| image.into_rgba8())
 }
 
-fn load_image(path: &Path, kind: Kind) -> Result<image::DynamicImage, String> {
+fn load_image(
+    path: &Path,
+    kind: Kind,
+    max_side: u32,
+) -> Result<(image::DynamicImage, [u32; 2]), String> {
     let mut reader = image::ImageReader::open(path)
         .and_then(|reader| reader.with_guessed_format())
         .map_err(|error| error.to_string())?;
@@ -349,34 +530,105 @@ fn load_image(path: &Path, kind: Kind) -> Result<image::DynamicImage, String> {
     limits.max_alloc = Some(256 * 1024 * 1024);
     limits.max_image_width = Some(32_768);
     limits.max_image_height = Some(32_768);
-    reader.limits(limits);
-    if kind == Kind::Full && reader.format() != Some(image::ImageFormat::Avif) {
-        let (width, height) = image::ImageReader::open(path)
-            .and_then(|reader| reader.with_guessed_format())
-            .map_err(|error| error.to_string())?
-            .into_dimensions()
-            .map_err(|error| error.to_string())?;
-        if u64::from(width) * u64::from(height) * 4 > MAX_IMAGE_BYTES as u64 {
-            return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
-        }
+    reader.limits(limits.clone());
+    if kind == Kind::Thumbnail && reader.format() == Some(image::ImageFormat::Jpeg) {
+        return decode_jpeg_thumbnail(reader.into_inner(), limits, 256.min(max_side).max(1));
     }
     let image = if reader.format() == Some(image::ImageFormat::Avif) {
-        decode_avif(path)?
+        decode_avif(reader.into_inner())?
     } else {
-        reader.decode().map_err(|error| error.to_string())?
+        let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+        let (width, height) = decoder.dimensions();
+        if kind == Kind::Full && u64::from(width) * u64::from(height) * 4 > MAX_IMAGE_BYTES as u64 {
+            return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
+        }
+        limits
+            .reserve(decoder.total_bytes())
+            .map_err(|error| error.to_string())?;
+        decoder
+            .set_limits(limits)
+            .map_err(|error| error.to_string())?;
+        image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?
     };
     let (width, height) = image.dimensions();
     if kind == Kind::Full && u64::from(width) * u64::from(height) * 4 > MAX_IMAGE_BYTES as u64 {
         return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
     }
-    Ok(image)
+    Ok((image, [width, height]))
 }
 
-fn decode_avif(path: &Path) -> Result<image::DynamicImage, String> {
+fn decode_jpeg_thumbnail(
+    mut reader: impl Read,
+    mut limits: image::Limits,
+    target: u32,
+) -> Result<(image::DynamicImage, [u32; 2]), String> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    use zune_jpeg::{JpegDecoder, JpegScale};
+
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    let options = DecoderOptions::default()
+        .set_strict_mode(false)
+        .set_max_width(32_768)
+        .set_max_height(32_768)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes.as_slice()), options);
+    decoder
+        .decode_headers()
+        .map_err(|error| error.to_string())?;
+    let (width, height) = decoder.dimensions().ok_or("JPEG dimensions unavailable")?;
+    limits
+        .check_dimensions(width as u32, height as u32)
+        .map_err(|error| error.to_string())?;
+    let fallback_limits = limits.clone();
+    let channels = if decoder.input_colorspace() == Some(ColorSpace::Luma) {
+        1
+    } else {
+        3
+    };
+    limits
+        .reserve((width as u64) * (height as u64) * channels)
+        .map_err(|error| error.to_string())?;
+    let largest = width.max(height);
+    let scale = if largest >= target as usize * 8 {
+        Some(JpegScale::Eighth)
+    } else if largest >= target as usize * 4 {
+        Some(JpegScale::Quarter)
+    } else if largest >= target as usize * 2 {
+        Some(JpegScale::Half)
+    } else {
+        None
+    };
+    if let Some(scale) = scale
+        && let Some((scaled_width, scaled_height)) = decoder.scaled_dimensions(scale)
+    {
+        let length = decoder
+            .scaled_output_buffer_size(scale)
+            .ok_or("JPEG thumbnail is too large")?;
+        let mut pixels = vec![0; length];
+        decoder
+            .decode_scaled_into(scale, &mut pixels)
+            .map_err(|error| error.to_string())?;
+        let image = image::RgbImage::from_raw(scaled_width as u32, scaled_height as u32, pixels)
+            .ok_or("Invalid JPEG thumbnail data")?;
+        return Ok((
+            image::DynamicImage::ImageRgb8(image),
+            [width as u32, height as u32],
+        ));
+    }
+    let mut fallback =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    fallback.limits(fallback_limits);
+    let image = fallback.decode().map_err(|error| error.to_string())?;
+    Ok((image, [width as u32, height as u32]))
+}
+
+fn decode_avif(reader: impl Read) -> Result<image::DynamicImage, String> {
     const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|error| error.to_string())?
+    reader
         .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
@@ -384,8 +636,11 @@ fn decode_avif(path: &Path) -> Result<image::DynamicImage, String> {
         return Err("AVIF file exceeds the 128 MiB input limit".into());
     }
 
+    let threads = std::thread::available_parallelism()
+        .map(|count| (count.get() / WORKERS).clamp(1, 4) as u32)
+        .unwrap_or(1);
     let config = zenavif::DecoderConfig::new()
-        .threads(1)
+        .threads(threads)
         .frame_size_limit(32_000_000)
         .prefer_8bit(true);
     let decoded = zenavif::decode_with(&bytes, &config, &zenavif::Unstoppable)
@@ -425,6 +680,98 @@ mod tests {
     use image::ImageEncoder;
     use std::time::{Duration, Instant};
 
+    fn queued_job(name: &str, class: u8, distance: usize) -> Job {
+        Job {
+            key: Key {
+                path: name.into(),
+                kind: Kind::Thumbnail,
+            },
+            generation: 0,
+            max_side: 1024,
+            priority: Priority::new(class, distance),
+        }
+    }
+
+    #[test]
+    fn queue_prioritizes_deduplicates_and_replaces_lower_priority_jobs() {
+        let mut queue = JobQueue::default();
+        for index in 0..QUEUE_SIZE {
+            assert!(
+                queue
+                    .push(queued_job(&index.to_string(), 0, index))
+                    .is_none()
+            );
+        }
+        queue.push(queued_job("10", 2, 1));
+        assert_eq!(queue.pending.len(), QUEUE_SIZE);
+        assert_eq!(queue.pop().unwrap().key.path, Path::new("10"));
+        queue.push(queued_job("selected", 3, 0));
+        assert_eq!(queue.pop().unwrap().key.path, Path::new("selected"));
+        queue.push(queued_job("extra", 0, 1000));
+        let displaced = queue.push(queued_job("visible", 2, 2)).unwrap();
+        assert_eq!(displaced.path, Path::new("extra"));
+        assert_eq!(
+            queue.push(queued_job("far", 0, 1000)).unwrap().path,
+            Path::new("far")
+        );
+        assert_eq!(queue.pop().unwrap().key.path, Path::new("visible"));
+    }
+
+    #[test]
+    fn selection_change_cancels_queued_jobs_but_not_running_jobs() {
+        let ctx = Context::default();
+        let mut cache = ImageCache::new(&ctx);
+        let queue_handle = Arc::clone(&cache.jobs);
+        let mut queue = queue_handle.0.lock().unwrap();
+        let queued = queued_job("old", 0, 0);
+        let running = queued_job("running", 1, 0);
+        cache.pending.insert(queued.key.clone());
+        cache.pending.insert(running.key.clone());
+        queue.push(queued);
+        drop(queue);
+        cache.set_selection(Some(Path::new("new")));
+        assert!(queue_handle.0.lock().unwrap().pending.is_empty());
+        assert!(!cache.pending.contains(&Key {
+            path: "old".into(),
+            kind: Kind::Thumbnail
+        }));
+        assert!(cache.pending.contains(&running.key));
+    }
+
+    #[test]
+    fn eviction_accounts_for_bytes_and_respects_protected_image() {
+        let ctx = Context::default();
+        let mut cache = ImageCache::new(&ctx);
+        let old = Key {
+            path: "old".into(),
+            kind: Kind::Thumbnail,
+        };
+        let new = Key {
+            path: "new".into(),
+            kind: Kind::Thumbnail,
+        };
+        for (key, used, bytes) in [(&old, 1, THUMB_BYTES), (&new, 2, 4)] {
+            cache.images.insert(
+                key.clone(),
+                CachedImage {
+                    tiles: Vec::new(),
+                    original_size: [1, 1],
+                    sample_size: [1, 1],
+                    bytes,
+                    used,
+                },
+            );
+        }
+        cache.thumb_count = 2;
+        cache.thumb_bytes = THUMB_BYTES + 4;
+        cache.evict(Kind::Thumbnail, &new);
+        assert!(!cache.images.contains_key(&old));
+        assert!(cache.images.contains_key(&new));
+        assert_eq!((cache.thumb_count, cache.thumb_bytes), (1, 4));
+        cache.clear();
+        assert_eq!((cache.thumb_count, cache.thumb_bytes), (0, 0));
+    }
+
     #[test]
     fn full_resolution_is_split_into_tiles_without_losing_edges() {
         let root = std::env::temp_dir().join(format!("viewer-tiles-{}", std::process::id()));
@@ -444,6 +791,53 @@ mod tests {
         assert_eq!(clipboard.dimensions(), (2200, 2));
         assert_eq!(clipboard.get_pixel(2199, 1).0, [255, 0, 0, 255]);
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn single_tile_preserves_transparency() {
+        let root = std::env::temp_dir().join(format!("viewer-single-tile-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("image.png");
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([200, 80, 40, 128]))
+            .save(&path)
+            .unwrap();
+        let decoded = decode(&path, Kind::Full, 1024).unwrap();
+        assert_eq!(decoded.tiles.len(), 1);
+        assert_eq!(
+            decoded.tiles[0].pixels.pixels()[0],
+            egui::Color32::from_rgba_unmultiplied(200, 80, 40, 128)
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn jpeg_thumbnail_uses_scaled_decode_and_keeps_original_dimensions() {
+        let root = std::env::temp_dir().join(format!("viewer-jpeg-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("large.jpg");
+        image::RgbImage::from_pixel(2048, 1024, image::Rgb([180, 90, 30]))
+            .save(&path)
+            .unwrap();
+        let (image, original) = load_image(&path, Kind::Thumbnail, 1024).unwrap();
+        assert_eq!(original, [2048, 1024]);
+        assert_eq!(image.dimensions(), (256, 128));
+        let decoded = decode(&path, Kind::Thumbnail, 1024).unwrap();
+        assert_eq!(decoded.original_size, [2048, 1024]);
+        assert_eq!(decoded.sample_size, [256, 128]);
+        let pixel = decoded.tiles[0].pixels.pixels()[0];
+        assert!(pixel.r() > pixel.g() && pixel.g() > pixel.b());
+        std::fs::remove_file(path).unwrap();
+        let gray = root.join("gray.jpg");
+        image::GrayImage::from_pixel(2048, 1024, image::Luma([128]))
+            .save(&gray)
+            .unwrap();
+        let (image, original) = load_image(&gray, Kind::Thumbnail, 1024).unwrap();
+        assert_eq!(original, [2048, 1024]);
+        assert_eq!(image.dimensions(), (256, 128));
+        assert_eq!(image.to_rgb8().get_pixel(0, 0).0, [128, 128, 128]);
+        std::fs::remove_file(gray).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
 

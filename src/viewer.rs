@@ -2,7 +2,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 
 use crate::app::{ViewerApp, ZoomAction};
 use crate::config::{FitMode, ViewMode};
-use crate::image_cache::Kind;
+use crate::image_cache::{Kind, Priority};
 use crate::zoom::{Zoom, anchored_offset};
 
 struct Entry {
@@ -15,6 +15,22 @@ struct Entry {
 struct Layout {
     entries: Vec<Entry>,
     size: Vec2,
+}
+
+#[derive(PartialEq)]
+struct LayoutKey {
+    viewport: Vec2,
+    pixels_per_point: f32,
+    view: ViewMode,
+    fit: FitMode,
+    captions: bool,
+    single_zoom: Zoom,
+    selected: usize,
+}
+
+pub(crate) struct LayoutCache {
+    key: LayoutKey,
+    layout: std::sync::Arc<Layout>,
 }
 
 fn preload_indices(selected: usize, len: usize, radius: usize) -> Vec<usize> {
@@ -35,6 +51,26 @@ fn preload_indices(selected: usize, len: usize, radius: usize) -> Vec<usize> {
     indices
 }
 
+fn preload_requests(selected: usize, len: usize) -> Vec<(usize, Kind, Priority)> {
+    let mut requests = Vec::new();
+    for index in preload_indices(selected, len, 12) {
+        let distance = index.abs_diff(selected);
+        if distance <= 2 {
+            requests.push((
+                index,
+                Kind::Full,
+                Priority::new(if distance == 0 { 3 } else { 1 }, distance),
+            ));
+        }
+        requests.push((
+            index,
+            Kind::Thumbnail,
+            Priority::new(if distance == 0 { 2 } else { 0 }, distance),
+        ));
+    }
+    requests
+}
+
 impl Layout {
     fn visible_range(&self, viewport: Rect) -> std::ops::Range<usize> {
         let start = self
@@ -49,39 +85,17 @@ impl Layout {
 
 fn layout(app: &ViewerApp, viewport: Vec2, pixels_per_point: f32) -> Layout {
     let viewport = viewport.max(vec2(1.0, 1.0));
-    let indices: Box<dyn Iterator<Item = usize>> = match app.config.view {
-        ViewMode::Continuous => Box::new(0..app.images.len()),
+    let indices = match app.config.view {
+        ViewMode::Continuous => 0..app.images.len(),
         ViewMode::Single => {
-            Box::new(std::iter::once(app.selected).filter(|i| *i < app.images.len()))
+            app.selected.min(app.images.len())..app.selected.saturating_add(1).min(app.images.len())
         }
     };
     let mut entries = Vec::new();
     let mut y = 16.0;
     let mut width = viewport.x;
     for index in indices {
-        let file = &app.images[index];
-        let original = app
-            .dimensions
-            .get(&file.relative_path)
-            .copied()
-            .unwrap_or([800, 600]);
-        let size = vec2(original[0].max(1) as f32, original[1].max(1) as f32);
-        let available = (viewport - vec2(40.0, if app.config.captions { 68.0 } else { 48.0 }))
-            .max(vec2(1.0, 1.0));
-        let fit = match app.config.fit {
-            FitMode::Screen => (available.x / size.x).min(available.y / size.y),
-            FitMode::Width => available.x / size.x,
-            FitMode::Height => available.y / size.y,
-            FitMode::Original => 1.0 / pixels_per_point,
-        } * pixels_per_point;
-        let zoom = match app.config.view {
-            ViewMode::Continuous => app
-                .continuous_zoom
-                .get(&file.relative_path)
-                .copied()
-                .unwrap_or_default(),
-            ViewMode::Single => app.single_zoom,
-        };
+        let (size, fit, zoom) = image_scale(app, index, viewport, pixels_per_point);
         let scale = zoom.scale(fit);
         let size = size * (scale / pixels_per_point);
         width = width.max(size.x + 32.0);
@@ -109,6 +123,70 @@ fn layout(app: &ViewerApp, viewport: Vec2, pixels_per_point: f32) -> Layout {
         entries,
         size: vec2(width, height),
     }
+}
+
+fn image_scale(
+    app: &ViewerApp,
+    index: usize,
+    viewport: Vec2,
+    pixels_per_point: f32,
+) -> (Vec2, f32, Zoom) {
+    let file = &app.images[index];
+    let original = app
+        .dimensions
+        .get(&file.relative_path)
+        .copied()
+        .unwrap_or([800, 600]);
+    let size = vec2(original[0].max(1) as f32, original[1].max(1) as f32);
+    let available = (viewport.max(vec2(1.0, 1.0))
+        - vec2(40.0, if app.config.captions { 68.0 } else { 48.0 }))
+    .max(vec2(1.0, 1.0));
+    let fit = match app.config.fit {
+        FitMode::Screen => (available.x / size.x).min(available.y / size.y),
+        FitMode::Width => available.x / size.x,
+        FitMode::Height => available.y / size.y,
+        FitMode::Original => 1.0 / pixels_per_point,
+    } * pixels_per_point;
+    let zoom = match app.config.view {
+        ViewMode::Continuous => app
+            .continuous_zoom
+            .get(&file.relative_path)
+            .copied()
+            .unwrap_or_default(),
+        ViewMode::Single => app.single_zoom,
+    };
+    (size, fit, zoom)
+}
+
+fn cached_layout(
+    app: &mut ViewerApp,
+    viewport: Vec2,
+    pixels_per_point: f32,
+) -> std::sync::Arc<Layout> {
+    let key = LayoutKey {
+        viewport,
+        pixels_per_point,
+        view: app.config.view,
+        fit: app.config.fit,
+        captions: app.config.captions,
+        single_zoom: app.single_zoom,
+        selected: if app.config.view == ViewMode::Single {
+            app.selected
+        } else {
+            0
+        },
+    };
+    if let Some(cache) = &app.layout_cache
+        && cache.key == key
+    {
+        return cache.layout.clone();
+    }
+    let layout = std::sync::Arc::new(layout(app, viewport, pixels_per_point));
+    app.layout_cache = Some(LayoutCache {
+        key,
+        layout: layout.clone(),
+    });
+    layout
 }
 
 pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
@@ -169,21 +247,23 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
     if app.config.view == ViewMode::Single
         && let Some(root) = &app.root
     {
-        for index in preload_indices(app.selected, app.images.len(), 20) {
+        let selected_path = root.join(&app.images[app.selected].relative_path);
+        app.cache.set_selection(Some(&selected_path));
+        for (index, kind, priority) in preload_requests(app.selected, app.images.len()) {
             let file = &app.images[index];
             let path = root.join(&file.relative_path);
             let dimensions = app
                 .cache
-                .get(&path, Kind::Full)
-                .map(|image| image.original_size)
-                .or_else(|| {
-                    app.cache
-                        .get(&path, Kind::Thumbnail)
-                        .map(|image| image.original_size)
-                });
-            if let Some(dimensions) = dimensions {
-                app.dimensions
-                    .insert(file.relative_path.clone(), dimensions);
+                .get_with_priority(&path, kind, priority)
+                .map(|image| image.original_size);
+            if index == app.selected
+                && let Some(dimensions) = dimensions
+                && app
+                    .dimensions
+                    .insert(file.relative_path.clone(), dimensions)
+                    != Some(dimensions)
+            {
+                app.layout_cache = None;
             }
         }
     }
@@ -214,7 +294,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
 
     let mut override_offset = None;
     if let Some((action, pointer)) = app.zoom_action.take() {
-        let previous = layout(app, viewport_size, pixels_per_point);
+        let previous = cached_layout(app, viewport_size, pixels_per_point);
         let local = pointer
             .filter(|pos| app.viewport_rect.contains(*pos))
             .map(|pos| pos - app.viewport_rect.min)
@@ -245,7 +325,10 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 ZoomAction::Out => current.step(old.fit, false),
                 ZoomAction::Reset => Zoom::Scale(1.0),
                 ZoomAction::Fit(mode) => {
-                    app.config.fit = mode;
+                    if app.config.fit != mode {
+                        app.config.fit = mode;
+                        app.config_dirty = true;
+                    }
                     Zoom::Fit
                 }
             };
@@ -253,10 +336,11 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 ViewMode::Continuous => {
                     app.continuous_zoom
                         .insert(app.images[target].relative_path.clone(), zoom);
+                    app.layout_cache = None;
                 }
                 ViewMode::Single => app.single_zoom = zoom,
             }
-            let updated = layout(app, viewport_size, pixels_per_point);
+            let updated = cached_layout(app, viewport_size, pixels_per_point);
             if let Some(new) = updated.entries.iter().find(|entry| entry.index == target) {
                 let ratio = new.scale / old.scale;
                 let max = (updated.size - viewport_size).max(Vec2::ZERO);
@@ -281,11 +365,13 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
             }
         }
     }
-    let current = layout(app, viewport_size, pixels_per_point);
+    let current = cached_layout(app, viewport_size, pixels_per_point);
     if let Some(index) = app.scroll_to.take() {
         if let Some(entry) = current.entries.iter().find(|entry| entry.index == index) {
             let y = if app.scroll_to_bottom {
                 (current.size.y - viewport_size.y).max(0.0)
+            } else if app.config.view == ViewMode::Single {
+                0.0
             } else {
                 (entry.rect.top() - 16.0).max(0.0)
             };
@@ -293,6 +379,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
         }
         app.scroll_to_bottom = false;
     } else if override_offset.is_none()
+        && app.config.view == ViewMode::Continuous
         && let Some((path, old_top)) = &app.scroll_anchor
         && let Some(entry) = current
             .entries
@@ -338,7 +425,14 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
             ui.painter().rect_filled(rect, 0.0, Color32::from_gray(27));
             if let Some(root) = &root {
                 let path = root.join(&file.relative_path);
-                if let Some(image) = app.cache.get(&path, Kind::Full) {
+                if let Some(image) = app.cache.get_with_priority(
+                    &path,
+                    Kind::Full,
+                    Priority::new(
+                        if entry.index == app.selected { 3 } else { 2 },
+                        entry.index.abs_diff(app.selected),
+                    ),
+                ) {
                     if app
                         .dimensions
                         .insert(file.relative_path.clone(), image.original_size)
@@ -428,6 +522,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
             }
         }
         if dimensions_changed {
+            app.layout_cache = None;
             ui.ctx().request_repaint();
         }
         (clicked, image_action)
@@ -494,23 +589,9 @@ pub fn selected_percentage(
     viewport: Vec2,
     pixels_per_point: f32,
 ) -> Option<(f32, bool)> {
-    let layout = layout(app, viewport, pixels_per_point);
-    let entry = layout
-        .entries
-        .iter()
-        .find(|entry| entry.index == app.selected)?;
-    let is_fit = match app.config.view {
-        ViewMode::Continuous => {
-            app.continuous_zoom
-                .get(&app.images[app.selected].relative_path)
-                .copied()
-                .unwrap_or_default()
-                == Zoom::Fit
-        }
-
-        ViewMode::Single => app.single_zoom == Zoom::Fit,
-    };
-    Some((entry.scale * 100.0, is_fit))
+    app.images.get(app.selected)?;
+    let (_, fit, zoom) = image_scale(app, app.selected, viewport, pixels_per_point);
+    Some((zoom.scale(fit) * 100.0, zoom == Zoom::Fit))
 }
 
 #[cfg(test)]
@@ -556,11 +637,101 @@ mod tests {
     }
 
     #[test]
-    fn preload_prioritizes_current_then_twenty_neighbors_each_way() {
-        let indices = preload_indices(30, 80, 20);
-        assert_eq!(indices.len(), 41);
+    fn preload_prioritizes_current_then_nearest_neighbors() {
+        let indices = preload_indices(30, 80, 12);
+        assert_eq!(indices.len(), 25);
         assert_eq!(&indices[..5], &[30, 31, 29, 32, 28]);
-        assert_eq!(indices[indices.len() - 2..], [50, 10]);
+        assert_eq!(indices[indices.len() - 2..], [42, 18]);
+        assert_eq!(preload_indices(0, 3, 12), [0, 1, 2]);
+        let requests = preload_requests(30, 80);
+        let full: Vec<_> = requests
+            .iter()
+            .filter(|(_, kind, _)| *kind == Kind::Full)
+            .map(|(index, _, _)| *index)
+            .collect();
+        let thumbs: Vec<_> = requests
+            .iter()
+            .filter(|(_, kind, _)| *kind == Kind::Thumbnail)
+            .map(|(index, _, _)| *index)
+            .collect();
+        assert_eq!(full, [30, 31, 29, 32, 28]);
+        assert_eq!(thumbs, indices);
+    }
+
+    #[test]
+    fn selected_percentage_matches_layout_for_all_fit_modes() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx, &["a.png", "b.png"]);
+        app.selected = 1;
+        let viewport = vec2(640.0, 480.0);
+        for view in [ViewMode::Single, ViewMode::Continuous] {
+            app.config.view = view;
+            for fit in [
+                FitMode::Screen,
+                FitMode::Width,
+                FitMode::Height,
+                FitMode::Original,
+            ] {
+                app.config.fit = fit;
+                let expected = layout(&app, viewport, 2.0);
+                let entry = expected
+                    .entries
+                    .iter()
+                    .find(|entry| entry.index == 1)
+                    .unwrap();
+                assert_eq!(
+                    selected_percentage(&app, viewport, 2.0),
+                    Some((entry.scale * 100.0, true))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_layout_reuses_results_and_invalidates_on_zoom_and_sort() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx, &["b.png", "a.png"]);
+        let viewport = vec2(640.0, 480.0);
+        let first = cached_layout(&mut app, viewport, 1.0);
+        let reused = cached_layout(&mut app, viewport, 1.0);
+        assert!(std::sync::Arc::ptr_eq(&first, &reused));
+        app.sort();
+        let sorted = cached_layout(&mut app, viewport, 1.0);
+        assert!(!std::sync::Arc::ptr_eq(&first, &sorted));
+        app.config.fit = FitMode::Width;
+        let changed = cached_layout(&mut app, viewport, 1.0);
+        assert!(!std::sync::Arc::ptr_eq(&sorted, &changed));
+    }
+
+    #[test]
+    fn distant_preload_does_not_insert_dimensions() {
+        let ctx = egui::Context::default();
+        let root = std::env::temp_dir().join(format!("viewer-preload-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("d.png");
+        image::RgbaImage::new(16, 8).save(&path).unwrap();
+        let mut app = test_app(&ctx, &["a.png", "b.png", "c.png", "d.png"]);
+        app.config.view = ViewMode::Single;
+        app.root = Some(root.clone());
+        app.dimensions.clear();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.cache.poll(&ctx);
+            if app
+                .cache
+                .get(&path, Kind::Thumbnail)
+                .is_some_and(|image| !image.tiles.is_empty())
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        frame(&ctx, &mut app, vec![], false);
+        assert!(!app.dimensions.contains_key(std::path::Path::new("d.png")));
+        drop(app);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

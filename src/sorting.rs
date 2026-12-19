@@ -47,12 +47,7 @@ fn natural_path(a: &Path, b: &Path) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
-pub fn sort(images: &mut [ImageFile], mode: SortMode, manual: &[PathBuf]) {
-    let positions: HashMap<&Path, usize> = manual
-        .iter()
-        .enumerate()
-        .map(|(index, path)| (path.as_path(), index))
-        .collect();
+pub fn sort(images: &mut [ImageFile], mode: SortMode, positions: &HashMap<PathBuf, usize>) {
     images.sort_by(|a, b| {
         let folder_a = a.relative_path.parent().unwrap_or(Path::new(""));
         let folder_b = b.relative_path.parent().unwrap_or(Path::new(""));
@@ -98,7 +93,7 @@ mod tests {
             item("2.png"),
             item("sub/a.png"),
         ];
-        sort(&mut files, SortMode::NameAscending, &[]);
+        sort(&mut files, SortMode::NameAscending, &HashMap::new());
         let paths: Vec<_> = files.iter().map(|f| f.relative_path.as_path()).collect();
         assert_eq!(
             paths,
@@ -117,7 +112,9 @@ mod tests {
         sort(
             &mut files,
             SortMode::Manual,
-            &[PathBuf::from("sub/a.png"), PathBuf::from("b.png")],
+            &[(PathBuf::from("sub/a.png"), 0), (PathBuf::from("b.png"), 1)]
+                .into_iter()
+                .collect(),
         );
         let paths: Vec<_> = files.iter().map(|f| f.relative_path.as_path()).collect();
         assert_eq!(

@@ -68,10 +68,14 @@ impl Drop for ConfigWriter {
 
 pub struct ViewerApp {
     pub config: Config,
-    saved_config: Config,
+    pub(crate) config_dirty: bool,
     writer: Option<ConfigWriter>,
     pub images: Vec<ImageFile>,
     pub(crate) sidebar_folder_starts: Vec<usize>,
+    pub(crate) sidebar_prefix_groups: Vec<usize>,
+    pub(crate) layout_cache: Option<crate::viewer::LayoutCache>,
+    manual_ranks: HashMap<PathBuf, usize>,
+    manual_ranks_root: Option<PathBuf>,
     pub selected: usize,
     pub root: Option<PathBuf>,
     pub cache: ImageCache,
@@ -137,11 +141,15 @@ impl ViewerApp {
     ) -> Self {
         let (scan_sender, scan_receiver) = mpsc::channel();
         let mut app = Self {
-            saved_config: config.clone(),
+            config_dirty: false,
             config,
             writer,
             images: Vec::new(),
             sidebar_folder_starts: Vec::new(),
+            sidebar_prefix_groups: Vec::new(),
+            layout_cache: None,
+            manual_ranks: HashMap::new(),
+            manual_ranks_root: None,
             selected: 0,
             root: None,
             cache: ImageCache::new(ctx),
@@ -202,9 +210,16 @@ impl ViewerApp {
 
     pub fn open_image_folder(&mut self, folder: PathBuf, ctx: &Context) {
         self.root = Some(folder.clone());
-        self.config.last_folder = Some(folder);
+        if self.config.last_folder.as_ref() != Some(&folder) {
+            self.config.last_folder = Some(folder);
+            self.config_dirty = true;
+        }
         self.images.clear();
         self.sidebar_folder_starts.clear();
+        self.sidebar_prefix_groups.clear();
+        self.layout_cache = None;
+        self.manual_ranks_root = None;
+        self.manual_ranks.clear();
         self.dimensions.clear();
         self.selected = 0;
         self.scroll = Vec2::ZERO;
@@ -381,11 +396,11 @@ impl ViewerApp {
     }
 
     pub fn persist(&mut self) {
-        if self.config != self.saved_config
+        if self.config_dirty
             && let Some(writer) = &self.writer
         {
             match writer.save(self.config.clone()) {
-                Ok(()) => self.saved_config = self.config.clone(),
+                Ok(()) => self.config_dirty = false,
                 Err(error) => self.status = error,
             }
         }
@@ -501,14 +516,24 @@ impl ViewerApp {
     }
 
     pub fn sort(&mut self) {
+        self.layout_cache = None;
         let selected = self.selected_path().map(Path::to_owned);
-        let manual = self
-            .root
-            .as_ref()
-            .and_then(|root| self.config.manual_orders.get(root))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        sorting::sort(&mut self.images, self.config.sort, manual);
+        if self.config.sort == SortMode::Manual && self.manual_ranks_root != self.root {
+            self.manual_ranks.clear();
+            if let Some(root) = &self.root {
+                if let Some(manual) = self.config.manual_orders.get(root) {
+                    self.manual_ranks.extend(
+                        manual
+                            .iter()
+                            .cloned()
+                            .enumerate()
+                            .map(|(index, path)| (path, index)),
+                    );
+                }
+                self.manual_ranks_root = Some(root.clone());
+            }
+        }
+        sorting::sort(&mut self.images, self.config.sort, &self.manual_ranks);
         if let Some(path) = selected {
             self.selected = self
                 .images
@@ -553,6 +578,7 @@ impl ViewerApp {
             self.status = "Images can only be moved within their folder".into();
             return;
         }
+        self.layout_cache = None;
         let selected = self.selected_path().map(Path::to_owned);
         let item = self.images.remove(from);
         let mut target = to + usize::from(after);
@@ -576,6 +602,8 @@ impl ViewerApp {
                     .collect(),
             );
             self.config.sort = SortMode::Manual;
+            self.config_dirty = true;
+            self.manual_ranks_root = None;
             self.status = "Manual order updated".into();
         }
         self.rebuild_sidebar_folder_starts();
@@ -583,6 +611,7 @@ impl ViewerApp {
 
     fn rebuild_sidebar_folder_starts(&mut self) {
         self.sidebar_folder_starts.clear();
+        self.sidebar_prefix_groups.clear();
         for index in 0..self.images.len() {
             let folder = self.images[index]
                 .relative_path
@@ -597,6 +626,8 @@ impl ViewerApp {
             if starts_group {
                 self.sidebar_folder_starts.push(index);
             }
+            self.sidebar_prefix_groups
+                .push(self.sidebar_folder_starts.len());
         }
     }
 }
@@ -627,11 +658,15 @@ pub(crate) fn test_app(ctx: &Context, paths: &[&str]) -> ViewerApp {
         .collect();
     let (scan_sender, scan_receiver) = mpsc::channel();
     let mut app = ViewerApp {
-        saved_config: config.clone(),
+        config_dirty: false,
         config,
         writer: None,
         images,
         sidebar_folder_starts: Vec::new(),
+        sidebar_prefix_groups: Vec::new(),
+        layout_cache: None,
+        manual_ranks: HashMap::new(),
+        manual_ranks_root: None,
         selected: 0,
         root: None,
         cache: ImageCache::new(ctx),
@@ -748,6 +783,30 @@ mod tests {
         app.reorder(1, 2, true);
         assert_eq!(app.selected_path(), Some(Path::new("a.png")));
         assert_eq!(app.images[2].relative_path, Path::new("sub/c.png"));
+    }
+
+    #[test]
+    fn manual_reorder_marks_config_dirty_and_persists_it() {
+        let ctx = Context::default();
+        let root = std::env::temp_dir().join(format!("viewer-dirty-config-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config.toml");
+        let mut app = test_app(&ctx, &["a.png", "b.png"]);
+        app.root = Some(PathBuf::from("images"));
+        app.writer = Some(ConfigWriter::new(path.clone()));
+        app.reorder(0, 1, true);
+        assert!(app.config_dirty);
+        app.persist();
+        assert!(!app.config_dirty);
+        drop(app);
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.sort, SortMode::Manual);
+        assert_eq!(
+            saved.manual_orders[Path::new("images")],
+            [PathBuf::from("b.png"), PathBuf::from("a.png")]
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

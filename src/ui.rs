@@ -4,13 +4,23 @@ use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, 
 
 use crate::app::{ViewerApp, ZoomAction};
 use crate::config::{Config, FitMode, ThemeMode, ViewMode};
-use crate::image_cache::Kind;
+use crate::image_cache::{Kind, Priority};
 use crate::sorting::SortMode;
 use crate::startup::{PlatformStartup, StartupManager};
 use crate::viewer;
 
 pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
     shortcuts(app, ui.ctx());
+    let selected = app.root.as_ref().and_then(|root| {
+        app.images
+            .get(app.selected)
+            .map(|file| root.join(&file.relative_path))
+    });
+    app.cache.set_selection(selected.as_deref());
+    if let Some(path) = &selected {
+        app.cache
+            .get_with_priority(path, Kind::Full, Priority::new(3, 0));
+    }
     if let Some(error) = &app.config_error {
         egui::Panel::top("config-error").show(ui, |ui| {
             ui.colored_label(
@@ -57,7 +67,11 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
             .default_size(app.config.sidebar_width)
             .size_range(120.0..=500.0)
             .show(ui, |ui| sidebar(app, ui));
-        app.config.sidebar_width = panel.response.rect.width();
+        let width = panel.response.rect.width();
+        if app.config.sidebar_width != width {
+            app.config.sidebar_width = width;
+            app.config_dirty = true;
+        }
     }
     egui::CentralPanel::default().show(ui, |ui| viewer::show(app, ui));
 }
@@ -110,9 +124,11 @@ fn shortcuts(app: &mut ViewerApp, ctx: &egui::Context) {
     }
     if keys[10] {
         app.config.toolbar = !app.config.toolbar;
+        app.config_dirty = true;
     }
     if keys[11] {
         app.config.sidebar = !app.config.sidebar;
+        app.config_dirty = true;
     }
     if keys[12] || (keys[13] && app.fullscreen) {
         app.fullscreen = !app.fullscreen;
@@ -187,6 +203,7 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
         if fit != app.config.fit {
             if app.images.is_empty() {
                 app.config.fit = fit;
+                app.config_dirty = true;
             } else {
                 app.zoom_action = Some((ZoomAction::Fit(fit), None));
             }
@@ -199,6 +216,7 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 ui.selectable_value(&mut app.config.view, ViewMode::Single, "Single image");
             });
         if app.config.view != old_view {
+            app.config_dirty = true;
             app.scroll_to = Some(app.selected);
         }
         let old_theme = app.config.theme;
@@ -210,6 +228,7 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 }
             });
         if old_theme != app.config.theme {
+            app.config_dirty = true;
             ui.ctx().set_theme(app.config.theme);
         }
         let old_sort = app.config.sort;
@@ -221,12 +240,14 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 }
             });
         if old_sort != app.config.sort {
+            app.config_dirty = true;
             app.sort();
             app.scroll_to = Some(app.selected);
         }
         let recursive = app.config.recursive;
         ui.checkbox(&mut app.config.recursive, "Subfolders");
         if recursive != app.config.recursive {
+            app.config_dirty = true;
             app.configure_watcher(ui.ctx());
             app.rescan(ui.ctx());
         }
@@ -243,10 +264,12 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 {
                     app.open_folder(root, false, ui.ctx());
                 }
-                ui.checkbox(
-                    &mut app.config.open_previous_folder,
-                    "Open previous folder on launch",
-                );
+                app.config_dirty |= ui
+                    .checkbox(
+                        &mut app.config.open_previous_folder,
+                        "Open previous folder on launch",
+                    )
+                    .changed();
                 if ui.button("Open config folder").clicked() {
                     match Config::path().and_then(|path| {
                         path.parent()
@@ -261,19 +284,30 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 let watching = app.config.watch_files;
                 ui.checkbox(&mut app.config.watch_files, "Watch folder for changes");
                 if watching != app.config.watch_files {
+                    app.config_dirty = true;
                     app.configure_watcher(ui.ctx());
                 }
-                ui.checkbox(&mut app.config.sidebar, "Thumbnail sidebar (F3)");
-                ui.checkbox(&mut app.config.status_bar, "Status bar");
-                ui.checkbox(&mut app.config.captions, "Image captions");
-                ui.checkbox(
-                    &mut app.config.reset_zoom_on_navigation,
-                    "Reset zoom on new image",
-                );
-                ui.add(
-                    egui::Slider::new(&mut app.config.thumbnail_size, 48.0..=160.0)
-                        .text("Thumbnail size"),
-                );
+                app.config_dirty |= ui
+                    .checkbox(&mut app.config.sidebar, "Thumbnail sidebar (F3)")
+                    .changed();
+                app.config_dirty |= ui
+                    .checkbox(&mut app.config.status_bar, "Status bar")
+                    .changed();
+                app.config_dirty |= ui
+                    .checkbox(&mut app.config.captions, "Image captions")
+                    .changed();
+                app.config_dirty |= ui
+                    .checkbox(
+                        &mut app.config.reset_zoom_on_navigation,
+                        "Reset zoom on new image",
+                    )
+                    .changed();
+                app.config_dirty |= ui
+                    .add(
+                        egui::Slider::new(&mut app.config.thumbnail_size, 48.0..=160.0)
+                            .text("Thumbnail size"),
+                    )
+                    .changed();
                 if ui.button("Toggle fullscreen (F11)").clicked() {
                     app.fullscreen = !app.fullscreen;
                     ui.ctx()
@@ -281,6 +315,7 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 }
                 if ui.button("Hide toolbar (F2 to restore)").clicked() {
                     app.config.toolbar = false;
+                    app.config_dirty = true;
                     ui.close();
                 }
             });
@@ -433,10 +468,9 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
         .id_salt("thumb-list")
         .show_viewport(ui, |ui, viewport| {
             let (_, canvas) = ui.allocate_space(vec2(width, content_height));
-            let groups_before =
-                |index: usize| folder_starts.partition_point(|folder_start| *folder_start <= index);
-            let row_top =
-                |index: usize| index as f32 * row_step + groups_before(index) as f32 * 24.0;
+            let row_top = |index: usize| {
+                index as f32 * row_step + app.sidebar_prefix_groups[index] as f32 * 24.0
+            };
             let mut low = 0;
             let mut high = app.images.len();
             while low < high {
@@ -454,7 +488,9 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 }
                 let file = &app.images[index];
                 let folder = file.relative_path.parent().unwrap_or(Path::new(""));
-                if folder_starts.binary_search(&index).is_ok() {
+                if index == 0
+                    || app.sidebar_prefix_groups[index] != app.sidebar_prefix_groups[index - 1]
+                {
                     let heading_top = y - 24.0;
                     if heading_top + 24.0 >= viewport.top() && heading_top <= viewport.bottom() {
                         ui.painter().text(
@@ -519,9 +555,18 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 ui.painter().rect_filled(thumb, 3.0, thumb_color);
                 if let Some(root) = &root {
                     let path = root.join(&file.relative_path);
-                    if let Some(image) = app.cache.get(&path, Kind::Thumbnail) {
-                        app.dimensions
-                            .insert(file.relative_path.clone(), image.original_size);
+                    if let Some(image) = app.cache.get_with_priority(
+                        &path,
+                        Kind::Thumbnail,
+                        Priority::new(2, index.abs_diff(app.selected)),
+                    ) {
+                        if app
+                            .dimensions
+                            .insert(file.relative_path.clone(), image.original_size)
+                            != Some(image.original_size)
+                        {
+                            app.layout_cache = None;
+                        }
                         let size =
                             vec2(image.original_size[0] as f32, image.original_size[1] as f32);
                         let scale = (thumb.width() / size.x).min(thumb.height() / size.y);
@@ -700,8 +745,10 @@ mod tests {
         assert!(text_position(&output, "Open config folder").is_some());
         output.textures_delta.clear();
         let previous = app.config.captions;
+        assert!(!app.config_dirty);
         let mut output = click(&ctx, &mut app, captions, egui::PointerButton::Primary);
         assert_ne!(app.config.captions, previous);
+        assert!(app.config_dirty);
         assert!(text_position(&output, "Image captions").is_some());
         output.textures_delta.clear();
         let mut output = click(
