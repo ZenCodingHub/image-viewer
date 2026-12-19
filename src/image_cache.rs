@@ -293,29 +293,7 @@ impl ImageCache {
 }
 
 fn decode(path: &Path, kind: Kind, max_side: u32) -> Result<Decoded, String> {
-    let mut reader = image::ImageReader::open(path)
-        .and_then(|reader| reader.with_guessed_format())
-        .map_err(|error| error.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    limits.max_image_width = Some(32_768);
-    limits.max_image_height = Some(32_768);
-    reader.limits(limits);
-    if kind == Kind::Full && reader.format() != Some(image::ImageFormat::Avif) {
-        let (width, height) = image::ImageReader::open(path)
-            .and_then(|reader| reader.with_guessed_format())
-            .map_err(|error| error.to_string())?
-            .into_dimensions()
-            .map_err(|error| error.to_string())?;
-        if u64::from(width) * u64::from(height) * 4 > FULL_BYTES as u64 {
-            return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
-        }
-    }
-    let image = if reader.format() == Some(image::ImageFormat::Avif) {
-        decode_avif(path)?
-    } else {
-        reader.decode().map_err(|error| error.to_string())?
-    };
+    let image = load_image(path, kind)?;
     let (width, height) = image.dimensions();
     let image = match kind {
         Kind::Thumbnail => {
@@ -326,12 +304,7 @@ fn decode(path: &Path, kind: Kind, max_side: u32) -> Result<Decoded, String> {
                 image
             }
         }
-        Kind::Full => {
-            if u64::from(width) * u64::from(height) * 4 > FULL_BYTES as u64 {
-                return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
-            }
-            image
-        }
+        Kind::Full => image,
     };
     let rgba = image.into_rgba8();
     let sample_size = [rgba.width(), rgba.height()];
@@ -361,6 +334,41 @@ fn decode(path: &Path, kind: Kind, max_side: u32) -> Result<Decoded, String> {
         original_size: [width, height],
         sample_size,
     })
+}
+
+pub fn decode_clipboard_image(path: &Path) -> Result<image::RgbaImage, String> {
+    load_image(path, Kind::Full).map(image::DynamicImage::into_rgba8)
+}
+
+fn load_image(path: &Path, kind: Kind) -> Result<image::DynamicImage, String> {
+    let mut reader = image::ImageReader::open(path)
+        .and_then(|reader| reader.with_guessed_format())
+        .map_err(|error| error.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    reader.limits(limits);
+    if kind == Kind::Full && reader.format() != Some(image::ImageFormat::Avif) {
+        let (width, height) = image::ImageReader::open(path)
+            .and_then(|reader| reader.with_guessed_format())
+            .map_err(|error| error.to_string())?
+            .into_dimensions()
+            .map_err(|error| error.to_string())?;
+        if u64::from(width) * u64::from(height) * 4 > FULL_BYTES as u64 {
+            return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
+        }
+    }
+    let image = if reader.format() == Some(image::ImageFormat::Avif) {
+        decode_avif(path)?
+    } else {
+        reader.decode().map_err(|error| error.to_string())?
+    };
+    let (width, height) = image.dimensions();
+    if kind == Kind::Full && u64::from(width) * u64::from(height) * 4 > FULL_BYTES as u64 {
+        return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
+    }
+    Ok(image)
 }
 
 fn decode_avif(path: &Path) -> Result<image::DynamicImage, String> {
@@ -431,6 +439,9 @@ mod tests {
         assert_eq!(decoded.tiles[2].origin, [2048, 0]);
         assert_eq!(decoded.tiles[2].size, [152, 2]);
         assert_eq!(decoded.tiles[2].pixels.pixels().last().unwrap().r(), 255);
+        let clipboard = decode_clipboard_image(&path).unwrap();
+        assert_eq!(clipboard.dimensions(), (2200, 2));
+        assert_eq!(clipboard.get_pixel(2199, 1).0, [255, 0, 0, 255]);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
@@ -451,6 +462,12 @@ mod tests {
         std::fs::write(&path, bmp).unwrap();
         assert!(
             decode(&path, Kind::Full, 1024)
+                .err()
+                .unwrap()
+                .contains("128 MiB full-resolution cache limit")
+        );
+        assert!(
+            decode_clipboard_image(&path)
                 .err()
                 .unwrap()
                 .contains("128 MiB full-resolution cache limit")

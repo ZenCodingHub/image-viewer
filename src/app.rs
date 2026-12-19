@@ -9,10 +9,12 @@ use egui::{Context, Pos2, Vec2};
 
 use crate::config::{Config, FitMode, ViewMode};
 use crate::filesystem::{self, ImageFile, ScanResult};
-use crate::image_cache::ImageCache;
+use crate::image_cache::{self, ImageCache};
 use crate::sorting::{self, SortMode};
 use crate::watcher::{FolderWatcher, Message as WatchMessage};
 use crate::zoom::Zoom;
+
+type CopyResult = (Option<arboard::Clipboard>, Result<(), String>);
 
 struct ConfigWriter {
     sender: Option<mpsc::Sender<Config>>,
@@ -86,8 +88,8 @@ pub struct ViewerApp {
     pub status: String,
     pub config_error: Option<String>,
     pub startup_error: Option<String>,
+    pub operation_error: Option<String>,
     pub scanning: bool,
-    pub choose_on_start: bool,
     pub dragging: Option<usize>,
     pub fullscreen: bool,
     watcher: Option<FolderWatcher>,
@@ -96,6 +98,9 @@ pub struct ViewerApp {
     scan_sender: mpsc::Sender<(u64, ScanResult)>,
     scan_receiver: mpsc::Receiver<(u64, ScanResult)>,
     scan_thread: Option<JoinHandle<()>>,
+    clipboard: Option<arboard::Clipboard>,
+    copy_receiver: Option<mpsc::Receiver<CopyResult>>,
+    open_receiver: Option<mpsc::Receiver<Result<(), String>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -120,17 +125,23 @@ impl ViewerApp {
             },
             Err(error) => (Config::default(), None, Some(error)),
         };
-        let downloads =
-            directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_owned));
-        let root = filesystem::fallback_folder(config.last_folder.as_deref(), downloads.as_deref());
+        Self::from_config(ctx, config, writer, config_error)
+    }
+
+    fn from_config(
+        ctx: &Context,
+        config: Config,
+        writer: Option<ConfigWriter>,
+        config_error: Option<String>,
+    ) -> Self {
         let (scan_sender, scan_receiver) = mpsc::channel();
-        let mut app = Self {
+        Self {
             saved_config: config.clone(),
             config,
             writer,
             images: Vec::new(),
             selected: 0,
-            root,
+            root: None,
             cache: ImageCache::new(ctx),
             dimensions: HashMap::new(),
             continuous_zoom: HashMap::new(),
@@ -146,8 +157,8 @@ impl ViewerApp {
             status: "Ready".into(),
             config_error,
             startup_error: None,
+            operation_error: None,
             scanning: false,
-            choose_on_start: false,
             dragging: None,
             fullscreen: false,
             watcher: None,
@@ -156,20 +167,20 @@ impl ViewerApp {
             scan_sender,
             scan_receiver,
             scan_thread: None,
-        };
-        if app.root.is_some() {
-            app.configure_watcher(ctx);
-            app.rescan(ctx);
-        } else {
-            app.choose_on_start = true;
+            clipboard: None,
+            copy_receiver: None,
+            open_receiver: None,
         }
-        app
     }
 
     pub fn choose_folder(&mut self, ctx: &Context) {
         let mut dialog = rfd::FileDialog::new().set_title("Choose an image folder");
-        if let Some(root) = &self.root {
-            dialog = dialog.set_directory(root);
+        let downloads =
+            directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_owned));
+        if let Some(folder) =
+            filesystem::fallback_folder(self.root.as_deref(), downloads.as_deref())
+        {
+            dialog = dialog.set_directory(folder);
         }
         if let Some(folder) = dialog.pick_folder() {
             self.root = Some(folder.clone());
@@ -221,6 +232,40 @@ impl ViewerApp {
 
     pub fn poll(&mut self, ctx: &Context) {
         self.cache.poll(ctx);
+        if let Some(receiver) = &self.copy_receiver {
+            match receiver.try_recv() {
+                Ok((clipboard, result)) => {
+                    self.copy_receiver = None;
+                    self.clipboard = clipboard;
+                    match result {
+                        Ok(()) => self.status = "Image copied to clipboard".into(),
+                        Err(error) => {
+                            self.operation_error = Some(format!("Could not copy image: {error}"))
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.copy_receiver = None;
+                    self.operation_error = Some("Image copy worker stopped unexpectedly".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(receiver) = &self.open_receiver {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.open_receiver = None;
+                    if let Err(error) = result {
+                        self.operation_error = Some(error);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.open_receiver = None;
+                    self.operation_error = Some("Folder opener stopped unexpectedly".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         while let Ok((generation, result)) = self.scan_receiver.try_recv() {
             if generation != self.scan_generation.load(Ordering::Relaxed) {
                 continue;
@@ -334,6 +379,109 @@ impl ViewerApp {
             .map(|file| file.relative_path.as_path())
     }
 
+    fn clipboard(&mut self) -> Result<&mut arboard::Clipboard, String> {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(arboard::Clipboard::new().map_err(|error| error.to_string())?);
+        }
+        self.clipboard
+            .as_mut()
+            .ok_or_else(|| "Clipboard unavailable".into())
+    }
+
+    pub fn copy_path(&mut self, path: &Path) {
+        if self.copy_receiver.is_some() {
+            self.operation_error = Some("An image copy is already in progress".into());
+            return;
+        }
+        let result = std::path::absolute(path)
+            .map_err(|error| error.to_string())
+            .and_then(|path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Path is not valid Unicode".into())
+            })
+            .and_then(|path| {
+                self.clipboard()?
+                    .set_text(path)
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(()) => self.status = "Image path copied to clipboard".into(),
+            Err(error) => self.operation_error = Some(format!("Could not copy path: {error}")),
+        }
+    }
+
+    pub fn copy_image(&mut self, path: PathBuf, ctx: &Context) {
+        if self.copy_receiver.is_some() {
+            self.operation_error = Some("An image copy is already in progress".into());
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        let mut clipboard = self.clipboard.take();
+        match thread::Builder::new()
+            .name("image-copy".into())
+            .spawn(move || {
+                let result = (|| {
+                    let image = image_cache::decode_clipboard_image(&path)?;
+                    if clipboard.is_none() {
+                        clipboard =
+                            Some(arboard::Clipboard::new().map_err(|error| error.to_string())?);
+                    }
+                    let data = arboard::ImageData {
+                        width: image.width() as usize,
+                        height: image.height() as usize,
+                        bytes: std::borrow::Cow::Owned(image.into_raw()),
+                    };
+                    clipboard
+                        .as_mut()
+                        .ok_or("Clipboard unavailable")?
+                        .set_image(data)
+                        .map_err(|error| error.to_string())
+                })();
+                let _ = sender.send((clipboard, result));
+                ctx.request_repaint();
+            }) {
+            Ok(_) => {
+                self.copy_receiver = Some(receiver);
+                self.status = "Copying image…".into();
+            }
+            Err(error) => {
+                self.operation_error = Some(format!("Could not start image copy: {error}"))
+            }
+        }
+    }
+
+    pub fn open_folder(&mut self, path: PathBuf, create: bool, ctx: &Context) {
+        if self.open_receiver.is_some() {
+            self.operation_error = Some("A folder is already opening".into());
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        match thread::Builder::new()
+            .name("open-folder".into())
+            .spawn(move || {
+                let result = (|| {
+                    if create {
+                        std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+                    }
+                    if !path.is_dir() {
+                        return Err(format!("Folder does not exist: {}", path.display()));
+                    }
+                    open::that_detached(&path).map_err(|error| error.to_string())
+                })()
+                .map_err(|error| format!("Could not open folder: {error}"));
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.open_receiver = Some(receiver),
+            Err(error) => {
+                self.operation_error = Some(format!("Could not start folder opener: {error}"))
+            }
+        }
+    }
+
     pub fn sort(&mut self) {
         let selected = self.selected_path().map(Path::to_owned);
         let manual = self
@@ -418,11 +566,6 @@ impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
-        if self.choose_on_start {
-            self.choose_on_start = false;
-            self.choose_folder(&ctx);
-        }
-
         crate::ui::show(self, ui);
         self.persist();
     }
@@ -466,8 +609,8 @@ pub(crate) fn test_app(ctx: &Context, paths: &[&str]) -> ViewerApp {
         status: String::new(),
         config_error: None,
         startup_error: None,
+        operation_error: None,
         scanning: false,
-        choose_on_start: false,
         dragging: None,
         fullscreen: false,
         watcher: None,
@@ -476,12 +619,59 @@ pub(crate) fn test_app(ctx: &Context, paths: &[&str]) -> ViewerApp {
         scan_sender,
         scan_receiver,
         scan_thread: None,
+        clipboard: None,
+        copy_receiver: None,
+        open_receiver: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_is_empty_even_with_a_saved_folder_and_watching_enabled() {
+        let ctx = Context::default();
+        let config = Config {
+            last_folder: Some(std::env::temp_dir()),
+            watch_files: true,
+            ..Config::default()
+        };
+        let mut app = ViewerApp::from_config(&ctx, config, None, None);
+        assert!(app.root.is_none());
+        assert!(app.images.is_empty());
+        assert!(!app.scanning);
+        assert!(app.watcher.is_none());
+        let mut output = ctx.run_ui(Default::default(), |ui| crate::ui::show(&mut app, ui));
+        let empty = output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "No images to display"
+        ));
+        output.textures_delta.clear();
+        assert!(empty);
+    }
+
+    #[test]
+    fn copying_missing_image_reports_background_error() {
+        let ctx = Context::default();
+        let mut app = test_app(&ctx, &[]);
+        let path =
+            std::env::temp_dir().join(format!("viewer-copy-missing-{}.png", std::process::id()));
+        assert!(!path.exists());
+        app.copy_image(path, &ctx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.operation_error.is_none() {
+            app.poll(&ctx);
+            assert!(Instant::now() < deadline, "image copy timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.operation_error
+                .as_ref()
+                .unwrap()
+                .contains("Could not copy image")
+        );
+        assert!(app.copy_receiver.is_none());
+    }
 
     #[test]
     fn manual_reordering_preserves_selection_and_folder_groups() {

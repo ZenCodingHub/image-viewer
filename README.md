@@ -5,8 +5,9 @@ A native Rust image viewer for Windows, macOS and Linux, built with egui.
 ## Run
 
 Install the Rust toolchain, then run `cargo build --release`. Take the release 
-file at target/release/image_viewer(.exe). Choose a folder
-with **Open folder**; the last accessible folder is restored on launch.
+file at target/release/image_viewer(.exe). The viewer starts empty; choose a
+folder with **Open folder**. The picker starts in Downloads, or in the current
+folder (or one of its first three accessible parents) if a folder is open.
 Supported formats include JPEG, PNG, WebP, GIF, BMP, TIFF and AVIF.
 Subfolder scanning and folder watching can be changed in the toolbar.
 
@@ -14,6 +15,10 @@ Use the sidebar to select images and drag thumbnails within a folder group to
 set a manual order. Sorting and other preferences are saved in the platform's
 configuration directory. Manual ordering uses paths relative to the selected
 folder and survives rescans and restarts.
+
+Right-click an image or its thumbnail to copy the image, copy its absolute
+path, or open its containing folder. **View options** also has shortcuts to
+open the current folder and the configuration folder.
 
 ## Controls
 
@@ -45,7 +50,7 @@ texture caches are bounded to 24 MiB and 128 MiB respectively, with up to
 in RGBA form are not loaded; when possible, a clearly labeled thumbnail
 preview is shown instead. Decoding and texture uploads can temporarily require
 additional memory. Other decoder limits may also prevent previews of very
-large images.
+large images. Copying an image uses the same full-resolution size limit.
 
 Run `cargo test` to test the application. Windows builds and tests have been
 checked; Linux and macOS builds and desktop behavior have not been verified.

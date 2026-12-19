@@ -132,8 +132,27 @@ mod tests {
     fn fallback_checks_parent_before_downloads() {
         let root = std::env::temp_dir().join(format!("viewer-fallback-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
-        let missing = root.join("missing").join("child");
-        assert_eq!(fallback_folder(Some(&missing), None), Some(root.clone()));
+        let downloads = root.join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let missing = root.join("missing").join("child").join("grandchild");
+        assert_eq!(
+            fallback_folder(None, Some(&downloads)),
+            Some(downloads.clone())
+        );
+        assert_eq!(
+            fallback_folder(Some(&root), Some(&downloads)),
+            Some(root.clone())
+        );
+        assert_eq!(
+            fallback_folder(Some(&missing), Some(&downloads)),
+            Some(root.clone())
+        );
+        assert_eq!(
+            fallback_folder(Some(&missing.join("great-grandchild")), Some(&downloads)),
+            Some(downloads.clone())
+        );
+        assert_eq!(fallback_folder(None, Some(&root.join("missing"))), None);
+        std::fs::remove_dir(downloads).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
 }

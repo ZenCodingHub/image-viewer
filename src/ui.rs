@@ -3,7 +3,7 @@ use std::path::Path;
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use crate::app::{ViewerApp, ZoomAction};
-use crate::config::{FitMode, ViewMode};
+use crate::config::{Config, FitMode, ViewMode};
 use crate::image_cache::Kind;
 use crate::sorting::SortMode;
 use crate::startup::{PlatformStartup, StartupManager};
@@ -18,6 +18,18 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 format!("{error}. Preferences will not be saved."),
             );
         });
+    }
+    if let Some(error) = &app.operation_error {
+        let mut dismiss = false;
+        egui::Panel::top("operation-error").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(Color32::LIGHT_RED, error);
+                dismiss = ui.button("Dismiss").clicked();
+            });
+        });
+        if dismiss {
+            app.operation_error = None;
+        }
     }
     if app.config.toolbar {
         egui::Panel::top("toolbar").show(ui, |ui| toolbar(app, ui));
@@ -207,36 +219,98 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
             app.configure_watcher(ui.ctx());
             app.rescan(ui.ctx());
         }
-        ui.menu_button("View options", |ui| {
-            startup_option(ui, &PlatformStartup, &mut app.startup_error);
-            let watching = app.config.watch_files;
-            ui.checkbox(&mut app.config.watch_files, "Watch folder for changes");
-            if watching != app.config.watch_files {
-                app.configure_watcher(ui.ctx());
-            }
-            ui.checkbox(&mut app.config.sidebar, "Thumbnail sidebar (F3)");
-            ui.checkbox(&mut app.config.status_bar, "Status bar");
-            ui.checkbox(&mut app.config.captions, "Image captions");
-            ui.checkbox(
-                &mut app.config.reset_zoom_on_navigation,
-                "Reset zoom on new image",
-            );
-            ui.add(
-                egui::Slider::new(&mut app.config.thumbnail_size, 48.0..=160.0)
-                    .text("Thumbnail size"),
-            );
-            if ui.button("Toggle fullscreen (F11)").clicked() {
-                app.fullscreen = !app.fullscreen;
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.fullscreen));
-                ui.close();
-            }
-            if ui.button("Hide toolbar (F2 to restore)").clicked() {
-                app.config.toolbar = false;
-                ui.close();
-            }
-        });
+        egui::menu::MenuButton::new("View options")
+            .config(
+                egui::menu::MenuConfig::default()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            )
+            .ui(ui, |ui| {
+                if ui
+                    .add_enabled(app.root.is_some(), egui::Button::new("Open current folder"))
+                    .clicked()
+                    && let Some(root) = app.root.clone()
+                {
+                    app.open_folder(root, false, ui.ctx());
+                }
+                if ui.button("Open config folder").clicked() {
+                    match Config::path().and_then(|path| {
+                        path.parent()
+                            .map(Path::to_owned)
+                            .ok_or_else(|| "Invalid configuration path".to_owned())
+                    }) {
+                        Ok(path) => app.open_folder(path, true, ui.ctx()),
+                        Err(error) => app.operation_error = Some(error),
+                    }
+                }
+                startup_option(ui, &PlatformStartup, &mut app.startup_error);
+                let watching = app.config.watch_files;
+                ui.checkbox(&mut app.config.watch_files, "Watch folder for changes");
+                if watching != app.config.watch_files {
+                    app.configure_watcher(ui.ctx());
+                }
+                ui.checkbox(&mut app.config.sidebar, "Thumbnail sidebar (F3)");
+                ui.checkbox(&mut app.config.status_bar, "Status bar");
+                ui.checkbox(&mut app.config.captions, "Image captions");
+                ui.checkbox(
+                    &mut app.config.reset_zoom_on_navigation,
+                    "Reset zoom on new image",
+                );
+                ui.add(
+                    egui::Slider::new(&mut app.config.thumbnail_size, 48.0..=160.0)
+                        .text("Thumbnail size"),
+                );
+                if ui.button("Toggle fullscreen (F11)").clicked() {
+                    app.fullscreen = !app.fullscreen;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.fullscreen));
+                }
+                if ui.button("Hide toolbar (F2 to restore)").clicked() {
+                    app.config.toolbar = false;
+                    ui.close();
+                }
+            });
     });
+}
+
+pub(crate) enum ImageAction {
+    CopyImage,
+    CopyPath,
+    OpenFolder,
+}
+
+pub(crate) fn image_context_menu(response: &egui::Response) -> Option<ImageAction> {
+    let mut action = None;
+    response.context_menu(|ui| {
+        if ui.button("Copy image").clicked() {
+            action = Some(ImageAction::CopyImage);
+            ui.close();
+        }
+        if ui.button("Copy image path").clicked() {
+            action = Some(ImageAction::CopyPath);
+            ui.close();
+        }
+        if ui.button("Open image folder").clicked() {
+            action = Some(ImageAction::OpenFolder);
+            ui.close();
+        }
+    });
+    action
+}
+
+pub(crate) fn run_image_action(
+    app: &mut ViewerApp,
+    action: ImageAction,
+    path: &Path,
+    ctx: &egui::Context,
+) {
+    match action {
+        ImageAction::CopyImage => app.copy_image(path.to_owned(), ctx),
+        ImageAction::CopyPath => app.copy_path(path),
+        ImageAction::OpenFolder => match path.parent() {
+            Some(folder) => app.open_folder(folder.to_owned(), false, ctx),
+            None => app.operation_error = Some("Image has no parent folder".into()),
+        },
+    }
 }
 
 fn startup_option(ui: &mut egui::Ui, manager: &impl StartupManager, error: &mut Option<String>) {
@@ -306,6 +380,7 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
     let mut clicked = None;
     let mut started = None;
     let mut drop_target = None;
+    let mut image_action = None;
     let root = app.root.clone();
     let width = ui.available_width().max(1.0);
     let thumb_size = app.config.thumbnail_size.min((width - 65.0).max(32.0));
@@ -358,10 +433,15 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                     ui.make_persistent_id(("thumbnail", &file.relative_path)),
                     Sense::click_and_drag(),
                 );
+                if let Some(root) = &root
+                    && let Some(action) = image_context_menu(&response)
+                {
+                    image_action = Some((action, root.join(&file.relative_path)));
+                }
                 if response.clicked() {
                     clicked = Some(index);
                 }
-                if response.drag_started() {
+                if response.drag_started_by(egui::PointerButton::Primary) {
                     started = Some(index);
                 }
                 let mut insertion_y = None;
@@ -446,6 +526,9 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 }
             }
         });
+    if let Some((action, path)) = image_action {
+        run_image_action(app, action, &path, ui.ctx());
+    }
     if let Some(index) = clicked {
         app.select(index, true);
     }
@@ -497,6 +580,197 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    fn app_frame(
+        ctx: &egui::Context,
+        app: &mut ViewerApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| show(app, ui),
+        )
+    }
+
+    fn text_position(output: &egui::FullOutput, text: &str) -> Option<Pos2> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                Some(shape.pos + vec2(4.0, 4.0))
+            }
+            _ => None,
+        })
+    }
+
+    fn click(
+        ctx: &egui::Context,
+        app: &mut ViewerApp,
+        pos: Pos2,
+        button: egui::PointerButton,
+    ) -> egui::FullOutput {
+        let mut output = app_frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+        output.textures_delta.clear();
+        let mut output = app_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        output.textures_delta.clear();
+        app_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+    }
+
+    #[test]
+    fn view_options_stays_open_after_changing_settings() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::test_app(&ctx, &["image.png"]);
+        app.config.sidebar = false;
+        let mut output = app_frame(&ctx, &mut app, vec![]);
+        let menu = text_position(&output, "View options").unwrap();
+        output.textures_delta.clear();
+        let mut output = click(&ctx, &mut app, menu, egui::PointerButton::Primary);
+        output.textures_delta.clear();
+        let mut output = app_frame(&ctx, &mut app, vec![]);
+        let captions = text_position(&output, "Image captions").unwrap();
+        assert!(text_position(&output, "Open current folder").is_some());
+        assert!(text_position(&output, "Open config folder").is_some());
+        output.textures_delta.clear();
+        let previous = app.config.captions;
+        let mut output = click(&ctx, &mut app, captions, egui::PointerButton::Primary);
+        assert_ne!(app.config.captions, previous);
+        assert!(text_position(&output, "Image captions").is_some());
+        output.textures_delta.clear();
+        let mut output = click(
+            &ctx,
+            &mut app,
+            pos2(1350.0, 850.0),
+            egui::PointerButton::Primary,
+        );
+        output.textures_delta.clear();
+        let mut output = app_frame(&ctx, &mut app, vec![]);
+        assert!(text_position(&output, "Image captions").is_none());
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn view_options_opens_current_root_instead_of_choosing_folder() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::test_app(&ctx, &[]);
+        let root = std::env::temp_dir().join(format!(
+            "viewer-current-folder-missing-{}",
+            std::process::id()
+        ));
+        assert!(!root.exists());
+        app.root = Some(root.clone());
+        let mut output = app_frame(&ctx, &mut app, vec![]);
+        let menu = text_position(&output, "View options").unwrap();
+        output.textures_delta.clear();
+        let mut output = click(&ctx, &mut app, menu, egui::PointerButton::Primary);
+        output.textures_delta.clear();
+        let mut output = app_frame(&ctx, &mut app, vec![]);
+        let open = text_position(&output, "Open current folder").unwrap();
+        output.textures_delta.clear();
+        let mut output = click(&ctx, &mut app, open, egui::PointerButton::Primary);
+        output.textures_delta.clear();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.operation_error.is_none() {
+            app.poll(&ctx);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "folder operation timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.operation_error
+                .as_ref()
+                .unwrap()
+                .contains(&root.display().to_string())
+        );
+    }
+
+    #[test]
+    fn right_click_image_or_thumbnail_shows_image_actions() {
+        for sidebar in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = crate::app::test_app(&ctx, &["image.png"]);
+            app.root = Some(std::env::temp_dir().join("viewer-context-test-missing"));
+            app.config.sidebar = sidebar;
+            app.config.status_bar = false;
+            app.config.captions = false;
+            app.config.view = ViewMode::Single;
+            let mut output = app_frame(&ctx, &mut app, vec![]);
+            let pos = if sidebar {
+                text_position(&output, "image.png").unwrap()
+            } else {
+                app.viewport_rect.center()
+            };
+            output.textures_delta.clear();
+            let mut output = click(&ctx, &mut app, pos, egui::PointerButton::Secondary);
+            output.textures_delta.clear();
+            let mut output = app_frame(&ctx, &mut app, vec![]);
+            for label in ["Copy image", "Copy image path", "Open image folder"] {
+                assert!(
+                    text_position(&output, label).is_some(),
+                    "{label}, sidebar={sidebar}"
+                );
+            }
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn image_menu_targets_the_right_clicked_thumbnail() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::test_app(&ctx, &["first.png", "sub\\second.png"]);
+        let root =
+            std::env::temp_dir().join(format!("viewer-context-missing-{}", std::process::id()));
+        assert!(!root.exists());
+        app.root = Some(root.clone());
+        app.config.status_bar = false;
+        app.config.captions = false;
+        let mut output = app_frame(&ctx, &mut app, vec![]);
+        let pos = text_position(&output, "second.png").unwrap();
+        output.textures_delta.clear();
+        let mut output = click(&ctx, &mut app, pos, egui::PointerButton::Secondary);
+        output.textures_delta.clear();
+        let mut output = app_frame(&ctx, &mut app, vec![]);
+        let open = text_position(&output, "Open image folder").unwrap();
+        output.textures_delta.clear();
+        let mut output = click(&ctx, &mut app, open, egui::PointerButton::Primary);
+        output.textures_delta.clear();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.operation_error.is_none() {
+            app.poll(&ctx);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "folder operation timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.operation_error
+                .as_ref()
+                .unwrap()
+                .contains(&root.join("sub").display().to_string())
+        );
+    }
 
     #[derive(Default)]
     struct FakeStartup {

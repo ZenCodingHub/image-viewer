@@ -266,6 +266,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
     let output = area.show_viewport(ui, |ui, viewport| {
         let (_, canvas) = ui.allocate_space(current.size);
         let mut clicked = None;
+        let mut image_action = None;
         let mut dimensions_changed = false;
         for entry in &current.entries {
             if !entry.rect.intersects(viewport.expand(120.0)) {
@@ -278,6 +279,11 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 ui.make_persistent_id(("viewer-image", &file.relative_path)),
                 Sense::click(),
             );
+            if let Some(root) = &root
+                && let Some(action) = crate::ui::image_context_menu(&response)
+            {
+                image_action = Some((action, root.join(&file.relative_path)));
+            }
             if response.clicked() {
                 clicked = Some(entry.index);
             }
@@ -378,7 +384,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
         if dimensions_changed {
             ui.ctx().request_repaint();
         }
-        clicked
+        (clicked, image_action)
     });
     app.scroll = output.state.clamped_offset();
     app.scroll_max = (output.content_size - output.inner_rect.size()).max(Vec2::ZERO);
@@ -397,7 +403,10 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 entry.rect.top(),
             )
         });
-    if let Some(index) = output.inner {
+    if let Some((action, path)) = output.inner.1 {
+        crate::ui::run_image_action(app, action, &path, ui.ctx());
+    }
+    if let Some(index) = output.inner.0 {
         app.select(index, false);
     } else if app.config.view == ViewMode::Continuous && override_offset.is_none() {
         let center = app.scroll.y + output.inner_rect.height() * 0.5;
