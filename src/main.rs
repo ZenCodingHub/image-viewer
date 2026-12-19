@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod config;
 mod filesystem;
@@ -22,7 +24,21 @@ const ICON: &[u8] = include_bytes!("..\\imgs\\icon.png");
 #[cfg(not(windows))]
 const ICON: &[u8] = include_bytes!("../imgs/icon.png");
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn AttachConsole(process_id: u32) -> i32;
+}
+
+fn attach_parent_console() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = AttachConsole(u32::MAX);
+    }
+}
+
 fn main() {
+    attach_parent_console();
     if std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--on-startup-toggle")

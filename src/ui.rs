@@ -3,7 +3,7 @@ use std::path::Path;
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use crate::app::{ViewerApp, ZoomAction};
-use crate::config::{Config, FitMode, ViewMode};
+use crate::config::{Config, FitMode, ThemeMode, ViewMode};
 use crate::image_cache::Kind;
 use crate::sorting::SortMode;
 use crate::startup::{PlatformStartup, StartupManager};
@@ -201,6 +201,17 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
         if app.config.view != old_view {
             app.scroll_to = Some(app.selected);
         }
+        let old_theme = app.config.theme;
+        egui::ComboBox::from_id_salt("theme")
+            .selected_text(theme_label(app.config.theme))
+            .show_ui(ui, |ui| {
+                for theme in [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark] {
+                    ui.selectable_value(&mut app.config.theme, theme, theme_label(theme));
+                }
+            });
+        if old_theme != app.config.theme {
+            ui.ctx().set_theme(app.config.theme);
+        }
         let old_sort = app.config.sort;
         egui::ComboBox::from_id_salt("sort")
             .selected_text(app.config.sort.label())
@@ -232,6 +243,10 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 {
                     app.open_folder(root, false, ui.ctx());
                 }
+                ui.checkbox(
+                    &mut app.config.open_previous_folder,
+                    "Open previous folder on launch",
+                );
                 if ui.button("Open config folder").clicked() {
                     match Config::path().and_then(|path| {
                         path.parent()
@@ -376,6 +391,24 @@ fn view_label(view: ViewMode) -> &'static str {
     }
 }
 
+fn theme_label(theme: ThemeMode) -> &'static str {
+    match theme {
+        ThemeMode::Auto => "Auto",
+        ThemeMode::Light => "Light",
+        ThemeMode::Dark => "Dark",
+    }
+}
+
+impl From<ThemeMode> for egui::ThemePreference {
+    fn from(theme: ThemeMode) -> Self {
+        match theme {
+            ThemeMode::Auto => Self::System,
+            ThemeMode::Light => Self::Light,
+            ThemeMode::Dark => Self::Dark,
+        }
+    }
+}
+
 fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
     let mut clicked = None;
     let mut started = None;
@@ -386,29 +419,46 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
     let thumb_size = app.config.thumbnail_size.min((width - 65.0).max(32.0));
     let row_height = thumb_size + 10.0;
     let row_step = row_height + ui.spacing().item_spacing.y;
-    let mut groups = 0;
-    let mut previous_folder = None;
-    for file in &app.images {
-        let folder = file.relative_path.parent().unwrap_or(Path::new(""));
-        if previous_folder != Some(folder) {
-            groups += 1;
-            previous_folder = Some(folder);
-        }
-    }
-
+    let folder_starts = &app.sidebar_folder_starts;
+    let groups = folder_starts.len();
     let content_height = app.images.len() as f32 * row_step + groups as f32 * 24.0;
+    let heading_color = ui.visuals().strong_text_color();
+    let text_color = ui.visuals().text_color();
+    let selected_color = ui.visuals().selection.bg_fill;
+    let hovered_color = ui.visuals().widgets.hovered.weak_bg_fill;
+    let row_color = ui.visuals().faint_bg_color;
+    let thumb_color = ui.visuals().extreme_bg_color;
+    let selected_stroke = ui.visuals().selection.stroke;
     egui::ScrollArea::vertical()
         .id_salt("thumb-list")
         .show_viewport(ui, |ui, viewport| {
             let (_, canvas) = ui.allocate_space(vec2(width, content_height));
-            let mut last_folder = None;
-            let mut y = 0.0;
-            for (index, file) in app.images.iter().enumerate() {
+            let groups_before =
+                |index: usize| folder_starts.partition_point(|folder_start| *folder_start <= index);
+            let row_top =
+                |index: usize| index as f32 * row_step + groups_before(index) as f32 * 24.0;
+            let mut low = 0;
+            let mut high = app.images.len();
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if row_top(middle) + row_height < viewport.top() - 120.0 {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            for index in low..app.images.len() {
+                let y = row_top(index);
+                if y - 24.0 > viewport.bottom() + 120.0 {
+                    break;
+                }
+                let file = &app.images[index];
                 let folder = file.relative_path.parent().unwrap_or(Path::new(""));
-                if last_folder != Some(folder) {
-                    if y + 24.0 >= viewport.top() && y <= viewport.bottom() {
+                if folder_starts.binary_search(&index).is_ok() {
+                    let heading_top = y - 24.0;
+                    if heading_top + 24.0 >= viewport.top() && heading_top <= viewport.bottom() {
                         ui.painter().text(
-                            canvas.min + vec2(5.0, y + 14.0),
+                            canvas.min + vec2(5.0, heading_top + 14.0),
                             Align2::LEFT_CENTER,
                             if folder.as_os_str().is_empty() {
                                 "Main folder".into()
@@ -416,14 +466,11 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                                 folder.display().to_string()
                             },
                             FontId::proportional(12.0),
-                            Color32::LIGHT_BLUE,
+                            heading_color,
                         );
                     }
-                    y += 24.0;
-                    last_folder = Some(folder);
                 }
                 let local = Rect::from_min_size(pos2(0.0, y), vec2(width, row_height));
-                y += row_step;
                 if !local.intersects(viewport.expand(120.0)) {
                     continue;
                 }
@@ -460,16 +507,16 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 let paint_rect =
                     rect.translate(vec2(0.0, (animated_index - index as f32) * row_step));
                 let color = if index == app.selected {
-                    Color32::from_rgb(39, 52, 72)
+                    selected_color
                 } else if response.hovered() {
-                    Color32::from_gray(45)
+                    hovered_color
                 } else {
-                    Color32::from_gray(30)
+                    row_color
                 };
                 ui.painter().rect_filled(paint_rect.shrink(1.0), 5.0, color);
                 let thumb =
                     Rect::from_min_size(paint_rect.min + vec2(5.0, 5.0), Vec2::splat(thumb_size));
-                ui.painter().rect_filled(thumb, 3.0, Color32::from_gray(18));
+                ui.painter().rect_filled(thumb, 3.0, thumb_color);
                 if let Some(root) = &root {
                     let path = root.join(&file.relative_path);
                     if let Some(image) = app.cache.get(&path, Kind::Thumbnail) {
@@ -508,13 +555,13 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                     Align2::LEFT_CENTER,
                     name,
                     FontId::proportional(12.0),
-                    Color32::LIGHT_GRAY,
+                    text_color,
                 );
                 if index == app.selected {
                     ui.painter().rect_stroke(
                         paint_rect.shrink(1.0),
                         5.0,
-                        Stroke::new(1.0, Color32::LIGHT_BLUE),
+                        selected_stroke,
                         StrokeKind::Inside,
                     );
                 }
@@ -649,6 +696,7 @@ mod tests {
         let mut output = app_frame(&ctx, &mut app, vec![]);
         let captions = text_position(&output, "Image captions").unwrap();
         assert!(text_position(&output, "Open current folder").is_some());
+        assert!(text_position(&output, "Open previous folder on launch").is_some());
         assert!(text_position(&output, "Open config folder").is_some());
         output.textures_delta.clear();
         let previous = app.config.captions;

@@ -71,6 +71,7 @@ pub struct ViewerApp {
     saved_config: Config,
     writer: Option<ConfigWriter>,
     pub images: Vec<ImageFile>,
+    pub(crate) sidebar_folder_starts: Vec<usize>,
     pub selected: usize,
     pub root: Option<PathBuf>,
     pub cache: ImageCache,
@@ -135,11 +136,12 @@ impl ViewerApp {
         config_error: Option<String>,
     ) -> Self {
         let (scan_sender, scan_receiver) = mpsc::channel();
-        Self {
+        let mut app = Self {
             saved_config: config.clone(),
             config,
             writer,
             images: Vec::new(),
+            sidebar_folder_starts: Vec::new(),
             selected: 0,
             root: None,
             cache: ImageCache::new(ctx),
@@ -170,31 +172,47 @@ impl ViewerApp {
             clipboard: None,
             copy_receiver: None,
             open_receiver: None,
+        };
+        ctx.set_theme(app.config.theme);
+        if app.config.open_previous_folder {
+            if let Some(folder) = app
+                .config
+                .last_folder
+                .clone()
+                .filter(|folder| filesystem::accessible_folder(folder))
+            {
+                app.open_image_folder(folder, ctx);
+            }
         }
+        app
     }
 
     pub fn choose_folder(&mut self, ctx: &Context) {
         let mut dialog = rfd::FileDialog::new().set_title("Choose an image folder");
         let downloads =
             directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_owned));
-        if let Some(folder) =
-            filesystem::fallback_folder(self.root.as_deref(), downloads.as_deref())
-        {
+        let previous = self.root.as_deref().or(self.config.last_folder.as_deref());
+        if let Some(folder) = filesystem::fallback_folder(previous, downloads.as_deref()) {
             dialog = dialog.set_directory(folder);
         }
         if let Some(folder) = dialog.pick_folder() {
-            self.root = Some(folder.clone());
-            self.config.last_folder = Some(folder);
-            self.images.clear();
-            self.dimensions.clear();
-            self.selected = 0;
-            self.scroll = Vec2::ZERO;
-            self.scroll_anchor = None;
-            self.continuous_zoom.clear();
-            self.single_zoom = Zoom::Fit;
-            self.configure_watcher(ctx);
-            self.rescan(ctx);
+            self.open_image_folder(folder, ctx);
         }
+    }
+
+    pub fn open_image_folder(&mut self, folder: PathBuf, ctx: &Context) {
+        self.root = Some(folder.clone());
+        self.config.last_folder = Some(folder);
+        self.images.clear();
+        self.sidebar_folder_starts.clear();
+        self.dimensions.clear();
+        self.selected = 0;
+        self.scroll = Vec2::ZERO;
+        self.scroll_anchor = None;
+        self.continuous_zoom.clear();
+        self.single_zoom = Zoom::Fit;
+        self.configure_watcher(ctx);
+        self.rescan(ctx);
     }
 
     pub fn rescan(&mut self, ctx: &Context) {
@@ -498,6 +516,7 @@ impl ViewerApp {
                 .position(|file| file.relative_path == path)
                 .unwrap_or(0);
         }
+        self.rebuild_sidebar_folder_starts();
     }
 
     pub fn select(&mut self, index: usize, scroll: bool) {
@@ -559,6 +578,26 @@ impl ViewerApp {
             self.config.sort = SortMode::Manual;
             self.status = "Manual order updated".into();
         }
+        self.rebuild_sidebar_folder_starts();
+    }
+
+    fn rebuild_sidebar_folder_starts(&mut self) {
+        self.sidebar_folder_starts.clear();
+        for index in 0..self.images.len() {
+            let folder = self.images[index]
+                .relative_path
+                .parent()
+                .unwrap_or(Path::new(""));
+            let starts_group = index == 0
+                || self.images[index - 1]
+                    .relative_path
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    != folder;
+            if starts_group {
+                self.sidebar_folder_starts.push(index);
+            }
+        }
     }
 }
 
@@ -587,11 +626,12 @@ pub(crate) fn test_app(ctx: &Context, paths: &[&str]) -> ViewerApp {
         .map(|image| (image.relative_path.clone(), [1000, 800]))
         .collect();
     let (scan_sender, scan_receiver) = mpsc::channel();
-    ViewerApp {
+    let mut app = ViewerApp {
         saved_config: config.clone(),
         config,
         writer: None,
         images,
+        sidebar_folder_starts: Vec::new(),
         selected: 0,
         root: None,
         cache: ImageCache::new(ctx),
@@ -622,7 +662,9 @@ pub(crate) fn test_app(ctx: &Context, paths: &[&str]) -> ViewerApp {
         clipboard: None,
         copy_receiver: None,
         open_receiver: None,
-    }
+    };
+    app.rebuild_sidebar_folder_starts();
+    app
 }
 
 #[cfg(test)]
@@ -630,24 +672,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_is_empty_even_with_a_saved_folder_and_watching_enabled() {
+    fn startup_opens_a_saved_folder_and_starts_watching() {
         let ctx = Context::default();
         let config = Config {
             last_folder: Some(std::env::temp_dir()),
+            open_previous_folder: true,
             watch_files: true,
             ..Config::default()
         };
-        let mut app = ViewerApp::from_config(&ctx, config, None, None);
+        let app = ViewerApp::from_config(&ctx, config, None, None);
+        assert_eq!(app.root.as_deref(), Some(std::env::temp_dir().as_path()));
+        assert!(app.scanning);
+        assert!(app.watcher.is_some());
+    }
+
+    #[test]
+    fn startup_keeps_saved_folder_as_picker_location_when_restore_is_disabled() {
+        let ctx = Context::default();
+        let config = Config {
+            last_folder: Some(std::env::temp_dir()),
+            open_previous_folder: false,
+            ..Config::default()
+        };
+        let app = ViewerApp::from_config(&ctx, config, None, None);
         assert!(app.root.is_none());
         assert!(app.images.is_empty());
         assert!(!app.scanning);
-        assert!(app.watcher.is_none());
-        let mut output = ctx.run_ui(Default::default(), |ui| crate::ui::show(&mut app, ui));
-        let empty = output.shapes.iter().any(|shape| matches!(
-            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "No images to display"
-        ));
-        output.textures_delta.clear();
-        assert!(empty);
+        assert_eq!(
+            app.config.last_folder.as_deref(),
+            Some(std::env::temp_dir().as_path())
+        );
     }
 
     #[test]

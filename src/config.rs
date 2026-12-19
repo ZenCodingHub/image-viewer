@@ -23,17 +23,27 @@ pub enum FitMode {
     Original,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub version: u32,
     pub last_folder: Option<PathBuf>,
+    pub open_previous_folder: bool,
     pub recursive: bool,
     pub watch_files: bool,
     pub sort: SortMode,
     pub manual_orders: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub view: ViewMode,
     pub fit: FitMode,
+    pub theme: ThemeMode,
     pub sidebar: bool,
     pub sidebar_width: f32,
     pub toolbar: bool,
@@ -48,12 +58,14 @@ impl Default for Config {
         Self {
             version: 1,
             last_folder: None,
+            open_previous_folder: false,
             recursive: true,
             watch_files: false,
             sort: SortMode::default(),
             manual_orders: BTreeMap::new(),
             view: ViewMode::default(),
             fit: FitMode::default(),
+            theme: ThemeMode::default(),
             sidebar: true,
             sidebar_width: 230.0,
             toolbar: true,

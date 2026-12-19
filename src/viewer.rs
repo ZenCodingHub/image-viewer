@@ -17,6 +17,36 @@ struct Layout {
     size: Vec2,
 }
 
+fn preload_indices(selected: usize, len: usize, radius: usize) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let selected = selected.min(len - 1);
+    let mut indices = Vec::with_capacity((radius * 2 + 1).min(len));
+    indices.push(selected);
+    for distance in 1..=radius {
+        if let Some(index) = selected.checked_add(distance).filter(|index| *index < len) {
+            indices.push(index);
+        }
+        if let Some(index) = selected.checked_sub(distance) {
+            indices.push(index);
+        }
+    }
+    indices
+}
+
+impl Layout {
+    fn visible_range(&self, viewport: Rect) -> std::ops::Range<usize> {
+        let start = self
+            .entries
+            .partition_point(|entry| entry.rect.bottom() < viewport.top());
+        let end = self.entries[start..]
+            .partition_point(|entry| entry.rect.top() <= viewport.bottom())
+            + start;
+        start..end
+    }
+}
+
 fn layout(app: &ViewerApp, viewport: Vec2, pixels_per_point: f32) -> Layout {
     let viewport = viewport.max(vec2(1.0, 1.0));
     let indices: Box<dyn Iterator<Item = usize>> = match app.config.view {
@@ -136,7 +166,27 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
     }
     let viewport_size = ui.available_size().max(vec2(1.0, 1.0));
     let pixels_per_point = ui.ctx().pixels_per_point();
-    let previous = layout(app, viewport_size, pixels_per_point);
+    if app.config.view == ViewMode::Single
+        && let Some(root) = &app.root
+    {
+        for index in preload_indices(app.selected, app.images.len(), 20) {
+            let file = &app.images[index];
+            let path = root.join(&file.relative_path);
+            let dimensions = app
+                .cache
+                .get(&path, Kind::Full)
+                .map(|image| image.original_size)
+                .or_else(|| {
+                    app.cache
+                        .get(&path, Kind::Thumbnail)
+                        .map(|image| image.original_size)
+                });
+            if let Some(dimensions) = dimensions {
+                app.dimensions
+                    .insert(file.relative_path.clone(), dimensions);
+            }
+        }
+    }
     if app.viewport_rect.contains(pointer.unwrap_or(Pos2::ZERO)) {
         let wheel: f32 = ui.input(|input| {
             input
@@ -164,6 +214,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
 
     let mut override_offset = None;
     if let Some((action, pointer)) = app.zoom_action.take() {
+        let previous = layout(app, viewport_size, pixels_per_point);
         let local = pointer
             .filter(|pos| app.viewport_rect.contains(*pos))
             .map(|pos| pos - app.viewport_rect.min)
@@ -268,10 +319,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
         let mut clicked = None;
         let mut image_action = None;
         let mut dimensions_changed = false;
-        for entry in &current.entries {
-            if !entry.rect.intersects(viewport.expand(120.0)) {
-                continue;
-            }
+        for entry in &current.entries[current.visible_range(viewport.expand(120.0))] {
             let file = &app.images[entry.index];
             let rect = entry.rect.translate(canvas.min.to_vec2());
             let response = ui.interact(
@@ -318,9 +366,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 } else {
                     let error = app.cache.error(&path, Kind::Full).map(str::to_owned);
                     let mut preview_shown = false;
-                    if error.is_some()
-                        && let Some(preview) = app.cache.get(&path, Kind::Thumbnail)
-                    {
+                    if let Some(preview) = app.cache.get(&path, Kind::Thumbnail) {
                         if app
                             .dimensions
                             .insert(file.relative_path.clone(), preview.original_size)
@@ -377,7 +423,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                     Align2::CENTER_TOP,
                     file.relative_path.to_string_lossy(),
                     FontId::proportional(11.0),
-                    Color32::LIGHT_GRAY,
+                    ui.visuals().text_color(),
                 );
             }
         }
@@ -389,20 +435,30 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
     app.scroll = output.state.clamped_offset();
     app.scroll_max = (output.content_size - output.inner_rect.size()).max(Vec2::ZERO);
     app.viewport_rect = output.inner_rect;
-    app.scroll_anchor = current
+    let anchor_index = current
         .entries
-        .iter()
-        .min_by(|a, b| {
-            (a.rect.top() - app.scroll.y)
-                .abs()
-                .total_cmp(&(b.rect.top() - app.scroll.y).abs())
-        })
-        .map(|entry| {
-            (
-                app.images[entry.index].relative_path.clone(),
-                entry.rect.top(),
-            )
-        });
+        .partition_point(|entry| entry.rect.top() < app.scroll.y);
+    let next = current.entries.get(anchor_index);
+    let previous = anchor_index
+        .checked_sub(1)
+        .and_then(|index| current.entries.get(index));
+    let anchor = match (previous, next) {
+        (Some(previous), Some(next)) => {
+            if (previous.rect.top() - app.scroll.y).abs() <= (next.rect.top() - app.scroll.y).abs()
+            {
+                Some(previous)
+            } else {
+                Some(next)
+            }
+        }
+        (entry, None) | (None, entry) => entry,
+    };
+    app.scroll_anchor = anchor.map(|entry| {
+        (
+            app.images[entry.index].relative_path.clone(),
+            entry.rect.top(),
+        )
+    });
     if let Some((action, path)) = output.inner.1 {
         crate::ui::run_image_action(app, action, &path, ui.ctx());
     }
@@ -410,17 +466,23 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
         app.select(index, false);
     } else if app.config.view == ViewMode::Continuous && override_offset.is_none() {
         let center = app.scroll.y + output.inner_rect.height() * 0.5;
-        let nearest = current
+        let next = current
             .entries
-            .iter()
-            .find(|entry| entry.rect.y_range().contains(center))
-            .or_else(|| {
-                current.entries.iter().min_by(|a, b| {
-                    (a.rect.center().y - center)
-                        .abs()
-                        .total_cmp(&(b.rect.center().y - center).abs())
-                })
-            });
+            .partition_point(|entry| entry.rect.center().y < center);
+        let nearest = current.entries.get(next).map_or_else(
+            || current.entries.last(),
+            |entry| {
+                Some(
+                    next.checked_sub(1)
+                        .and_then(|index| current.entries.get(index))
+                        .filter(|previous| {
+                            (previous.rect.center().y - center).abs()
+                                <= (entry.rect.center().y - center).abs()
+                        })
+                        .unwrap_or(entry),
+                )
+            },
+        );
         if let Some(entry) = nearest {
             app.selected = entry.index;
         }
@@ -471,6 +533,34 @@ mod tests {
         };
         let mut output = ctx.run_ui(input, |ui| show(app, ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn visible_range_only_selects_intersecting_entries() {
+        let layout = Layout {
+            entries: (0..5)
+                .map(|index| Entry {
+                    index,
+                    rect: Rect::from_min_size(pos2(0.0, index as f32 * 100.0), vec2(50.0, 80.0)),
+                    fit: 1.0,
+                    scale: 1.0,
+                })
+                .collect(),
+            size: vec2(50.0, 480.0),
+        };
+
+        assert_eq!(
+            layout.visible_range(Rect::from_min_max(pos2(0.0, 90.0), pos2(50.0, 215.0))),
+            1..3
+        );
+    }
+
+    #[test]
+    fn preload_prioritizes_current_then_twenty_neighbors_each_way() {
+        let indices = preload_indices(30, 80, 20);
+        assert_eq!(indices.len(), 41);
+        assert_eq!(&indices[..5], &[30, 31, 29, 32, 28]);
+        assert_eq!(indices[indices.len() - 2..], [50, 10]);
     }
 
     #[test]

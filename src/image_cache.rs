@@ -11,9 +11,10 @@ use image::GenericImageView;
 const WORKERS: usize = 2;
 const QUEUE_SIZE: usize = 32;
 const THUMB_LIMIT: usize = 256;
-const FULL_LIMIT: usize = 4;
+const FULL_LIMIT: usize = 48;
 const THUMB_BYTES: usize = 24 * 1024 * 1024;
-const FULL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+const FULL_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Kind {
@@ -355,7 +356,7 @@ fn load_image(path: &Path, kind: Kind) -> Result<image::DynamicImage, String> {
             .map_err(|error| error.to_string())?
             .into_dimensions()
             .map_err(|error| error.to_string())?;
-        if u64::from(width) * u64::from(height) * 4 > FULL_BYTES as u64 {
+        if u64::from(width) * u64::from(height) * 4 > MAX_IMAGE_BYTES as u64 {
             return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
         }
     }
@@ -365,7 +366,7 @@ fn load_image(path: &Path, kind: Kind) -> Result<image::DynamicImage, String> {
         reader.decode().map_err(|error| error.to_string())?
     };
     let (width, height) = image.dimensions();
-    if kind == Kind::Full && u64::from(width) * u64::from(height) * 4 > FULL_BYTES as u64 {
+    if kind == Kind::Full && u64::from(width) * u64::from(height) * 4 > MAX_IMAGE_BYTES as u64 {
         return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
     }
     Ok(image)
