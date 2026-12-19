@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use egui::{Context, Pos2, Vec2};
 
 use crate::config::{Config, FitMode, ViewMode};
-use crate::filesystem::{self, ImageFile, ScanResult};
+use crate::filesystem::{self, ImageFile, ScanEvent};
 use crate::image_cache::{self, ImageCache};
 use crate::sorting::{self, SortMode};
 use crate::watcher::{FolderWatcher, Message as WatchMessage};
@@ -100,9 +100,12 @@ pub struct ViewerApp {
     watcher: Option<FolderWatcher>,
     watch_pending: Option<Instant>,
     scan_generation: Arc<AtomicU64>,
-    scan_sender: mpsc::Sender<(u64, ScanResult)>,
-    scan_receiver: mpsc::Receiver<(u64, ScanResult)>,
+    scan_sender: mpsc::Sender<(u64, ScanEvent)>,
+    scan_receiver: mpsc::Receiver<(u64, ScanEvent)>,
     scan_thread: Option<JoinHandle<()>>,
+    scan_errors: Vec<String>,
+    scan_selection: Option<PathBuf>,
+    scan_replaced_images: bool,
     clipboard: Option<arboard::Clipboard>,
     copy_receiver: Option<mpsc::Receiver<CopyResult>>,
     open_receiver: Option<mpsc::Receiver<Result<(), String>>>,
@@ -177,20 +180,22 @@ impl ViewerApp {
             scan_sender,
             scan_receiver,
             scan_thread: None,
+            scan_errors: Vec::new(),
+            scan_selection: None,
+            scan_replaced_images: false,
             clipboard: None,
             copy_receiver: None,
             open_receiver: None,
         };
         ctx.set_theme(app.config.theme);
-        if app.config.open_previous_folder {
-            if let Some(folder) = app
+        if app.config.open_previous_folder
+            && let Some(folder) = app
                 .config
                 .last_folder
                 .clone()
                 .filter(|folder| filesystem::accessible_folder(folder))
-            {
-                app.open_image_folder(folder, ctx);
-            }
+        {
+            app.open_image_folder(folder, ctx);
         }
         app
     }
@@ -235,24 +240,31 @@ impl ViewerApp {
             self.choose_folder(ctx);
             return;
         };
-        let generation = self.scan_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = self.scan_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let current = Arc::clone(&self.scan_generation);
         let sender = self.scan_sender.clone();
         let recursive = self.config.recursive;
         let ctx = ctx.clone();
+        self.scan_selection = self.selected_path().map(Path::to_owned);
+        self.scan_errors.clear();
+        self.scan_replaced_images = false;
         self.scanning = true;
         self.cache.clear();
         self.status = format!("Scanning {}…", root.display());
         let worker = thread::Builder::new()
             .name("image-scan".into())
             .spawn(move || {
-                let result = filesystem::scan_until_cancelled(&root, recursive, || {
-                    current.load(Ordering::Relaxed) != generation
-                });
-                if let Some(result) = result {
-                    let _ = sender.send((generation, result));
-                    ctx.request_repaint();
-                }
+                filesystem::scan_in_batches_until_cancelled(
+                    &root,
+                    recursive,
+                    filesystem::SCAN_BATCH_SIZE,
+                    || current.load(Ordering::Acquire) != generation,
+                    |event| {
+                        let sent = sender.send((generation, event)).is_ok();
+                        ctx.request_repaint();
+                        sent
+                    },
+                );
             });
         match worker {
             Ok(worker) => self.scan_thread = Some(worker),
@@ -299,41 +311,59 @@ impl ViewerApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        while let Ok((generation, result)) = self.scan_receiver.try_recv() {
-            if generation != self.scan_generation.load(Ordering::Relaxed) {
+        while let Ok((generation, event)) = self.scan_receiver.try_recv() {
+            if generation != self.scan_generation.load(Ordering::Acquire) {
                 continue;
             }
-            let selected_path = self.selected_path().map(Path::to_owned);
-            self.images = result.images;
-            let present: std::collections::HashSet<&Path> = self
-                .images
-                .iter()
-                .map(|file| file.relative_path.as_path())
-                .collect();
-            self.dimensions
-                .retain(|path, _| present.contains(path.as_path()));
-            self.continuous_zoom
-                .retain(|path, _| present.contains(path.as_path()));
-            self.sort();
-            self.selected = selected_path
-                .as_deref()
-                .and_then(|path| {
-                    self.images
+            match event {
+                ScanEvent::Batch(batch) => {
+                    self.scan_errors.extend(batch.errors);
+                    if !batch.images.is_empty() {
+                        if !self.scan_replaced_images {
+                            self.images.clear();
+                            self.scan_replaced_images = true;
+                        }
+                        self.images.extend(batch.images);
+                        self.sort();
+                        self.restore_scan_selection();
+                    }
+                    self.status = format!(
+                        "{} images found; scanning…",
+                        if self.scan_replaced_images {
+                            self.images.len()
+                        } else {
+                            0
+                        }
+                    );
+                }
+                ScanEvent::Complete => {
+                    if !self.scan_replaced_images {
+                        self.images.clear();
+                        self.sort();
+                    }
+                    let present: std::collections::HashSet<&Path> = self
+                        .images
                         .iter()
-                        .position(|file| file.relative_path == path)
-                })
-                .unwrap_or(0);
-            self.scanning = false;
-            self.status = if result.errors.is_empty() {
-                format!("{} images found", self.images.len())
-            } else {
-                format!(
-                    "{} images found; {} scan error(s): {}",
-                    self.images.len(),
-                    result.errors.len(),
-                    result.errors[0]
-                )
-            };
+                        .map(|file| file.relative_path.as_path())
+                        .collect();
+                    self.dimensions
+                        .retain(|path, _| present.contains(path.as_path()));
+                    self.continuous_zoom
+                        .retain(|path, _| present.contains(path.as_path()));
+                    self.restore_scan_selection();
+                    self.scanning = false;
+                    self.status = if self.scan_errors.is_empty() {
+                        format!("{} images found", self.images.len())
+                    } else {
+                        format!(
+                            "{} images found; {} scan error(s): {}",
+                            self.images.len(),
+                            self.scan_errors.len(),
+                            self.scan_errors[0]
+                        )
+                    };
+                }
+            }
         }
         if self
             .scan_thread
@@ -410,6 +440,20 @@ impl ViewerApp {
         self.images
             .get(self.selected)
             .map(|file| file.relative_path.as_path())
+    }
+
+    fn restore_scan_selection(&mut self) {
+        if let Some(index) = self.scan_selection.as_deref().and_then(|path| {
+            self.images
+                .iter()
+                .position(|file| file.relative_path == path)
+        }) {
+            self.selected = index;
+        } else if self.images.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.images.len() - 1);
+        }
     }
 
     fn clipboard(&mut self) -> Result<&mut arboard::Clipboard, String> {
@@ -555,6 +599,12 @@ impl ViewerApp {
             self.scroll = Vec2::ZERO;
         }
         self.selected = index;
+        if self.scanning {
+            self.scan_selection = self
+                .images
+                .get(index)
+                .map(|file| file.relative_path.clone());
+        }
         if scroll || self.config.view == ViewMode::Single {
             self.scroll_to = Some(index);
         }
@@ -694,6 +744,9 @@ pub(crate) fn test_app(ctx: &Context, paths: &[&str]) -> ViewerApp {
         scan_sender,
         scan_receiver,
         scan_thread: None,
+        scan_errors: Vec::new(),
+        scan_selection: None,
+        scan_replaced_images: false,
         clipboard: None,
         copy_receiver: None,
         open_receiver: None,
@@ -760,6 +813,94 @@ mod tests {
                 .contains("Could not copy image")
         );
         assert!(app.copy_receiver.is_none());
+    }
+
+    #[test]
+    fn scan_batches_sort_incrementally_and_finish_only_on_complete() {
+        let ctx = Context::default();
+        let mut app = test_app(&ctx, &["b.png", "old.png"]);
+        let generation = 4;
+        app.scan_generation.store(generation, Ordering::Relaxed);
+        app.scanning = true;
+        app.scan_selection = Some(PathBuf::from("b.png"));
+        app.scan_sender
+            .send((
+                generation,
+                ScanEvent::Batch(crate::filesystem::ScanResult {
+                    images: vec![
+                        ImageFile {
+                            relative_path: PathBuf::from("z.png"),
+                            size: 0,
+                            modified: None,
+                        },
+                        ImageFile {
+                            relative_path: PathBuf::from("b.png"),
+                            size: 0,
+                            modified: None,
+                        },
+                    ],
+                    errors: vec!["unreadable entry".into()],
+                }),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+
+        assert!(app.scanning);
+        assert_eq!(
+            app.images
+                .iter()
+                .map(|image| image.relative_path.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("b.png"), Path::new("z.png")]
+        );
+        assert_eq!(app.selected_path(), Some(Path::new("b.png")));
+
+        app.scan_sender
+            .send((
+                generation,
+                ScanEvent::Batch(crate::filesystem::ScanResult {
+                    images: vec![ImageFile {
+                        relative_path: PathBuf::from("a.png"),
+                        size: 0,
+                        modified: None,
+                    }],
+                    errors: Vec::new(),
+                }),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert!(app.scanning);
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.selected_path(), Some(Path::new("b.png")));
+
+        app.scan_sender
+            .send((
+                generation - 1,
+                ScanEvent::Batch(crate::filesystem::ScanResult {
+                    images: vec![ImageFile {
+                        relative_path: PathBuf::from("stale.png"),
+                        size: 0,
+                        modified: None,
+                    }],
+                    errors: vec!["stale error".into()],
+                }),
+            ))
+            .unwrap();
+        app.scan_sender
+            .send((generation - 1, ScanEvent::Complete))
+            .unwrap();
+        app.poll(&ctx);
+        assert!(app.scanning);
+        assert_eq!(app.images.len(), 3);
+        assert!(!app.status.contains("stale error"));
+
+        app.scan_sender
+            .send((generation, ScanEvent::Complete))
+            .unwrap();
+        app.poll(&ctx);
+        assert!(!app.scanning);
+        assert_eq!(app.images.len(), 3);
+        assert!(app.status.contains("unreadable entry"));
     }
 
     #[test]

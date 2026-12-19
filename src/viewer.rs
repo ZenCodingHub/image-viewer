@@ -5,6 +5,7 @@ use crate::config::{FitMode, ViewMode};
 use crate::image_cache::{Kind, Priority};
 use crate::zoom::{Zoom, anchored_offset};
 
+#[derive(Clone)]
 struct Entry {
     index: usize,
     rect: Rect,
@@ -12,6 +13,7 @@ struct Entry {
     scale: f32,
 }
 
+#[derive(Clone)]
 struct Layout {
     entries: Vec<Entry>,
     size: Vec2,
@@ -189,6 +191,102 @@ fn cached_layout(
     layout
 }
 
+pub(crate) fn refresh_layout_images(app: &mut ViewerApp, indices: impl IntoIterator<Item = usize>) {
+    let mut indices: Vec<_> = indices.into_iter().collect();
+    indices.sort_unstable();
+    indices.dedup();
+    let Some(mut cache) = app.layout_cache.take() else {
+        return;
+    };
+    if indices.is_empty() {
+        app.layout_cache = Some(cache);
+        return;
+    }
+    let expected = LayoutKey {
+        viewport: cache.key.viewport,
+        pixels_per_point: cache.key.pixels_per_point,
+        view: app.config.view,
+        fit: app.config.fit,
+        captions: app.config.captions,
+        single_zoom: app.single_zoom,
+        selected: if app.config.view == ViewMode::Single {
+            app.selected
+        } else {
+            0
+        },
+    };
+    if cache.key != expected {
+        return;
+    }
+    let viewport = cache.key.viewport;
+    let pixels_per_point = cache.key.pixels_per_point;
+    let updates: Vec<_> = indices
+        .iter()
+        .copied()
+        .filter(|index| *index < app.images.len())
+        .map(|index| {
+            let (size, fit, zoom) = image_scale(app, index, viewport, pixels_per_point);
+            (index, size * (zoom.scale(fit) / pixels_per_point), fit, zoom.scale(fit))
+        })
+        .collect();
+    let first = indices
+        .iter()
+        .filter_map(|index| {
+            cache
+                .layout
+                .entries
+                .iter()
+                .position(|entry| entry.index == *index)
+        })
+        .min();
+    let Some(first) = first else {
+        return;
+    };
+    let layout = std::sync::Arc::make_mut(&mut cache.layout);
+    for (index, size, fit, scale) in updates {
+        let Some(entry) = layout
+            .entries
+            .iter_mut()
+            .find(|entry| entry.index == index)
+        else {
+            continue;
+        };
+        entry.rect = Rect::from_min_size(entry.rect.min, size);
+        entry.fit = fit;
+        entry.scale = scale;
+    }
+    let gap = if app.config.captions { 44.0 } else { 24.0 };
+    for position in first..layout.entries.len() {
+        let top = if position == 0 {
+            16.0
+        } else {
+            layout.entries[position - 1].rect.bottom() + gap
+        };
+        layout.entries[position].rect.set_top(top);
+    }
+    let width = layout
+        .entries
+        .iter()
+        .fold(viewport.x, |width, entry| width.max(entry.rect.width() + 32.0));
+    let content_bottom = layout
+        .entries
+        .last()
+        .map_or(16.0, |entry| entry.rect.bottom() + gap);
+    if app.config.view == ViewMode::Single && content_bottom < viewport.y {
+        let shift = (viewport.y - content_bottom) * 0.5;
+        for entry in &mut layout.entries {
+            entry.rect = entry.rect.translate(vec2(0.0, shift));
+        }
+    }
+    for entry in &mut layout.entries {
+        let top = entry.rect.top();
+        entry.rect.set_left((width - entry.rect.width()) * 0.5);
+        entry.rect.set_top(top);
+    }
+    layout.size = vec2(width, content_bottom.max(viewport.y));
+    app.layout_cache = Some(cache);
+}
+
 pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
     if app.images.is_empty() {
         ui.vertical_centered(|ui| {
@@ -244,6 +342,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
     }
     let viewport_size = ui.available_size().max(vec2(1.0, 1.0));
     let pixels_per_point = ui.ctx().pixels_per_point();
+    let mut preload_layout_updates = Vec::new();
     if app.config.view == ViewMode::Single
         && let Some(root) = &app.root
     {
@@ -263,10 +362,11 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                     .insert(file.relative_path.clone(), dimensions)
                     != Some(dimensions)
             {
-                app.layout_cache = None;
+                preload_layout_updates.push(index);
             }
         }
     }
+    refresh_layout_images(app, preload_layout_updates);
     if app.viewport_rect.contains(pointer.unwrap_or(Pos2::ZERO)) {
         let wheel: f32 = ui.input(|input| {
             input
@@ -405,7 +505,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
         let (_, canvas) = ui.allocate_space(current.size);
         let mut clicked = None;
         let mut image_action = None;
-        let mut dimensions_changed = false;
+        let mut dimensions_changed = Vec::new();
         for entry in &current.entries[current.visible_range(viewport.expand(120.0))] {
             let file = &app.images[entry.index];
             let rect = entry.rect.translate(canvas.min.to_vec2());
@@ -438,7 +538,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                         .insert(file.relative_path.clone(), image.original_size)
                         != Some(image.original_size)
                     {
-                        dimensions_changed = true;
+                        dimensions_changed.push(entry.index);
                     }
                     let sample = vec2(image.sample_size[0] as f32, image.sample_size[1] as f32);
                     for tile in &image.tiles {
@@ -466,7 +566,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                             .insert(file.relative_path.clone(), preview.original_size)
                             != Some(preview.original_size)
                         {
-                            dimensions_changed = true;
+                            dimensions_changed.push(entry.index);
                         }
                         if let Some(tile) = preview.tiles.first() {
                             ui.painter().image(
@@ -521,11 +621,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 );
             }
         }
-        if dimensions_changed {
-            app.layout_cache = None;
-            ui.ctx().request_repaint();
-        }
-        (clicked, image_action)
+        (clicked, image_action, dimensions_changed)
     });
     app.scroll = output.state.clamped_offset();
     app.scroll_max = (output.content_size - output.inner_rect.size()).max(Vec2::ZERO);
@@ -581,6 +677,11 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
         if let Some(entry) = nearest {
             app.selected = entry.index;
         }
+    }
+    if !output.inner.2.is_empty() {
+        drop(current);
+        refresh_layout_images(app, output.inner.2);
+        ui.ctx().request_repaint();
     }
 }
 

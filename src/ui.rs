@@ -464,6 +464,7 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
     let row_color = ui.visuals().faint_bg_color;
     let thumb_color = ui.visuals().extreme_bg_color;
     let selected_stroke = ui.visuals().selection.stroke;
+    let mut layout_updates = Vec::new();
     egui::ScrollArea::vertical()
         .id_salt("thumb-list")
         .show_viewport(ui, |ui, viewport| {
@@ -565,7 +566,7 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                             .insert(file.relative_path.clone(), image.original_size)
                             != Some(image.original_size)
                         {
-                            app.layout_cache = None;
+                            layout_updates.push(index);
                         }
                         let size =
                             vec2(image.original_size[0] as f32, image.original_size[1] as f32);
@@ -618,6 +619,7 @@ fn sidebar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 }
             }
         });
+    viewer::refresh_layout_images(app, layout_updates);
     if let Some((action, path)) = image_action {
         run_image_action(app, action, &path, ui.ctx());
     }

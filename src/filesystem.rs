@@ -3,6 +3,8 @@ use std::time::SystemTime;
 
 use walkdir::WalkDir;
 
+pub const SCAN_BATCH_SIZE: usize = 512;
+
 #[derive(Clone, Debug)]
 pub struct ImageFile {
     pub relative_path: PathBuf,
@@ -10,9 +12,16 @@ pub struct ImageFile {
     pub modified: Option<SystemTime>,
 }
 
+#[derive(Debug, Default)]
 pub struct ScanResult {
     pub images: Vec<ImageFile>,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum ScanEvent {
+    Batch(ScanResult),
+    Complete,
 }
 
 #[cfg(test)]
@@ -23,50 +32,94 @@ pub fn scan(root: &Path, recursive: bool) -> ScanResult {
     })
 }
 
+#[cfg(test)]
 pub fn scan_until_cancelled(
     root: &Path,
     recursive: bool,
     cancelled: impl Fn() -> bool,
 ) -> Option<ScanResult> {
+    let mut result = ScanResult::default();
+    let complete =
+        scan_in_batches_until_cancelled(root, recursive, SCAN_BATCH_SIZE, cancelled, |event| {
+            match event {
+                ScanEvent::Batch(batch) => {
+                    result.images.extend(batch.images);
+                    result.errors.extend(batch.errors);
+                    true
+                }
+                ScanEvent::Complete => true,
+            }
+        });
+    complete.then_some(result)
+}
+
+pub fn scan_in_batches_until_cancelled(
+    root: &Path,
+    recursive: bool,
+    batch_size: usize,
+    cancelled: impl Fn() -> bool,
+    mut emit: impl FnMut(ScanEvent) -> bool,
+) -> bool {
     let walker = WalkDir::new(root)
         .follow_links(false)
         .follow_root_links(false)
         .max_depth(if recursive { usize::MAX } else { 1 });
-    let mut result = ScanResult {
-        images: Vec::new(),
-        errors: Vec::new(),
-    };
+    let batch_size = batch_size.max(1);
+    let mut batch = ScanResult::default();
+    let mut entries = 0;
     for entry in walker {
         if cancelled() {
-            return None;
+            return false;
         }
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                result.errors.push(error.to_string());
+                batch.errors.push(error.to_string());
+                entries += 1;
+                if entries >= batch_size {
+                    if !emit(ScanEvent::Batch(std::mem::take(&mut batch))) {
+                        return false;
+                    }
+                    entries = 0;
+                }
                 continue;
             }
         };
-        if !entry.file_type().is_file() || !is_supported(entry.path()) {
-            continue;
+        entries += 1;
+        if entry.file_type().is_file() && is_supported(entry.path()) {
+            match entry.path().strip_prefix(root) {
+                Ok(relative_path) => match entry.metadata() {
+                    Ok(metadata) => batch.images.push(ImageFile {
+                        relative_path: relative_path.to_owned(),
+                        size: metadata.len(),
+                        modified: metadata.modified().ok(),
+                    }),
+                    Err(error) => batch.errors.push(error.to_string()),
+                },
+                Err(error) => batch.errors.push(error.to_string()),
+            }
         }
-        let relative_path = match entry.path().strip_prefix(root) {
-            Ok(path) => path.to_owned(),
-            Err(error) => {
-                result.errors.push(error.to_string());
-                continue;
+        if entries >= batch_size {
+            if (!batch.images.is_empty() || !batch.errors.is_empty())
+                && !emit(ScanEvent::Batch(std::mem::take(&mut batch)))
+            {
+                return false;
             }
-        };
-        match entry.metadata() {
-            Ok(metadata) => result.images.push(ImageFile {
-                relative_path,
-                size: metadata.len(),
-                modified: metadata.modified().ok(),
-            }),
-            Err(error) => result.errors.push(error.to_string()),
+            entries = 0;
         }
     }
-    Some(result)
+    if cancelled() {
+        return false;
+    }
+    if (!batch.images.is_empty() || !batch.errors.is_empty())
+        && !emit(ScanEvent::Batch(batch))
+    {
+        return false;
+    }
+    if cancelled() {
+        return false;
+    }
+    emit(ScanEvent::Complete)
 }
 
 fn is_supported(path: &Path) -> bool {
@@ -126,6 +179,78 @@ mod tests {
         std::fs::remove_file(root.join("sub").join("c.png")).unwrap();
         std::fs::remove_dir(root.join("sub")).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn batched_scan_sends_batches_before_one_complete_marker() {
+        let root = PathBuf::from("target").join(format!("viewer-batched-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..7 {
+            std::fs::write(root.join(format!("{index}.png")), []).unwrap();
+        }
+
+        let mut events = Vec::new();
+        assert!(scan_in_batches_until_cancelled(
+            &root,
+            false,
+            3,
+            || false,
+            |event| {
+                events.push(event);
+                true
+            }
+        ));
+        assert!(matches!(events.last(), Some(ScanEvent::Complete)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ScanEvent::Complete))
+                .count(),
+            1
+        );
+        let image_count: usize = events
+            .iter()
+            .map(|event| match event {
+                ScanEvent::Batch(batch) => {
+                    assert!(batch.images.len() <= 3);
+                    batch.images.len()
+                }
+                ScanEvent::Complete => 0,
+            })
+            .sum();
+        assert_eq!(image_count, 7);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batched_scan_can_be_cancelled_without_a_complete_marker() {
+        let root =
+            PathBuf::from("target").join(format!("viewer-batched-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..5 {
+            std::fs::write(root.join(format!("{index}.png")), []).unwrap();
+        }
+
+        let cancelled = std::cell::Cell::new(false);
+        let mut saw_complete = false;
+        assert!(!scan_in_batches_until_cancelled(
+            &root,
+            false,
+            2,
+            || cancelled.get(),
+            |event| {
+                if matches!(event, ScanEvent::Complete) {
+                    saw_complete = true;
+                } else {
+                    cancelled.set(true);
+                }
+                true
+            }
+        ));
+        assert!(!saw_complete);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

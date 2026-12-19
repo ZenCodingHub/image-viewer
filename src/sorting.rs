@@ -39,38 +39,57 @@ impl SortMode {
     }
 }
 
-fn natural_path(a: &Path, b: &Path) -> Ordering {
-    let lower_a = a.to_string_lossy().to_lowercase();
-    let lower_b = b.to_string_lossy().to_lowercase();
-    natord::compare(&lower_a, &lower_b)
-        .then_with(|| lower_a.cmp(&lower_b))
+struct SortEntry<'a> {
+    image: &'a ImageFile,
+    lower_path: String,
+    lower_folder: String,
+}
+
+fn natural_lower(a: &str, b: &str) -> Ordering {
+    natord::compare(a, b)
         .then_with(|| a.cmp(b))
 }
 
 pub fn sort(images: &mut [ImageFile], mode: SortMode, positions: &HashMap<PathBuf, usize>) {
-    images.sort_by(|a, b| {
-        let folder_a = a.relative_path.parent().unwrap_or(Path::new(""));
-        let folder_b = b.relative_path.parent().unwrap_or(Path::new(""));
-        natural_path(folder_a, folder_b)
+    let mut entries: Vec<SortEntry<'_>> = images
+        .iter()
+        .map(|image| {
+            let folder = image
+                .relative_path
+                .parent()
+                .unwrap_or(Path::new(""));
+            SortEntry {
+                image,
+                lower_path: image.relative_path.to_string_lossy().to_lowercase(),
+                lower_folder: folder.to_string_lossy().to_lowercase(),
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        natural_lower(&a.lower_folder, &b.lower_folder)
             .then_with(|| match mode {
-                SortMode::NameAscending => natural_path(&a.relative_path, &b.relative_path),
-                SortMode::NameDescending => natural_path(&b.relative_path, &a.relative_path),
-                SortMode::DateAscending => a.modified.cmp(&b.modified),
-                SortMode::DateDescending => b.modified.cmp(&a.modified),
-                SortMode::SizeDescending => b.size.cmp(&a.size),
+                SortMode::NameAscending => natural_lower(&a.lower_path, &b.lower_path),
+                SortMode::NameDescending => natural_lower(&b.lower_path, &a.lower_path),
+                SortMode::DateAscending => a.image.modified.cmp(&b.image.modified),
+                SortMode::DateDescending => b.image.modified.cmp(&a.image.modified),
+                SortMode::SizeDescending => b.image.size.cmp(&a.image.size),
                 SortMode::Manual => positions
-                    .get(a.relative_path.as_path())
+                    .get(a.image.relative_path.as_path())
                     .copied()
                     .unwrap_or(usize::MAX)
                     .cmp(
                         &positions
-                            .get(b.relative_path.as_path())
+                            .get(b.image.relative_path.as_path())
                             .copied()
                             .unwrap_or(usize::MAX),
                     ),
             })
-            .then_with(|| natural_path(&a.relative_path, &b.relative_path))
+            .then_with(|| natural_lower(&a.lower_path, &b.lower_path))
     });
+    let sorted: Vec<ImageFile> = entries.into_iter().map(|entry| entry.image.clone()).collect();
+    for (destination, source) in images.iter_mut().zip(sorted) {
+        *destination = source;
+    }
 }
 
 #[cfg(test)]
