@@ -123,22 +123,48 @@ jobs:
         if: matrix.platform == 'linux'
         shell: bash
         run: |
-          mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/512x512/apps
+          set -euo pipefail
+
+          mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/512x512/apps dist
+
           cp "target/${{ matrix.target }}/release/image_viewer" AppDir/usr/bin/image_viewer
           cp imgs/icon.png AppDir/usr/share/icons/hicolor/512x512/apps/image-viewer.png
+
           ln -s usr/bin/image_viewer AppDir/AppRun
           ln -s usr/share/icons/hicolor/512x512/apps/image-viewer.png AppDir/image-viewer.png
           ln -s image-viewer.png AppDir/.DirIcon
-          printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Image Viewer' \
-            'Exec=image_viewer' 'Icon=image-viewer' 'Categories=Graphics;Viewer;' \
+
+          printf '%s\n' \
+            '[Desktop Entry]' \
+            'Type=Application' \
+            'Name=Image Viewer' \
+            'Exec=image_viewer' \
+            'Icon=image-viewer' \
+            'Categories=Graphics;Viewer;' \
             'Terminal=false' > AppDir/image-viewer.desktop
+
           curl --fail --location --retry 3 \
-            -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.appimage_arch }}.AppImage"
+            -o appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.appimage_arch }}.AppImage"
+
           echo "${{ matrix.appimagetool_sha256 }}  appimagetool" | sha256sum --check
           chmod +x appimagetool
-          ARCH=${{ matrix.appimage_arch }} APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool \
+
+          curl --fail --location --retry 3 \
+            -o runtime \
+            "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${{ matrix.appimage_arch }}"
+
+          echo "${{ matrix.runtime_sha256 }}  runtime" | sha256sum --check
+          chmod +x runtime
+
+          ARCH=${{ matrix.appimage_arch }} APPIMAGE_EXTRACT_AND_RUN=1 \
+            ./appimagetool --runtime-file runtime \
             AppDir "dist/image_viewer_${{ matrix.suffix }}.AppImage"
+
+          chmod +x "dist/image_viewer_${{ matrix.suffix }}.AppImage"
+
           "dist/image_viewer_${{ matrix.suffix }}.AppImage" --appimage-extract >/dev/null
+
           cmp imgs/icon.png squashfs-root/.DirIcon
           test -x squashfs-root/AppRun
           grep -Fx 'Icon=image-viewer' squashfs-root/image-viewer.desktop
