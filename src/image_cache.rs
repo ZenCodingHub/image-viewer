@@ -1,5 +1,4 @@
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -142,7 +141,9 @@ pub struct ImageCache {
     generation: Arc<AtomicU64>,
     pending: HashSet<Key>,
     images: HashMap<Key, CachedImage>,
-    lru: BinaryHeap<Reverse<(u64, Key)>>,
+    /// LRU order, least recently used first. One entry per cached image, so
+    /// it cannot grow between evictions the way a push-only heap could.
+    lru: VecDeque<Key>,
     errors: HashMap<Key, String>,
     uploads: VecDeque<Upload>,
     pending_bytes: usize,
@@ -255,7 +256,11 @@ struct ThreadPermit {
 
 impl Drop for ThreadPermit {
     fn drop(&mut self) {
-        let mut state = self.budget.state.lock().expect("AVIF thread budget poisoned");
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .expect("AVIF thread budget poisoned");
         state.available += self.threads;
         self.budget.available.notify_one();
     }
@@ -327,7 +332,7 @@ impl ImageCache {
             generation,
             pending: HashSet::new(),
             images: HashMap::new(),
-            lru: BinaryHeap::new(),
+            lru: VecDeque::new(),
             errors: HashMap::new(),
             uploads: VecDeque::new(),
             pending_bytes: 0,
@@ -423,7 +428,7 @@ impl ImageCache {
                         Kind::Thumbnail => self.thumb_count += 1,
                         Kind::Full => self.full_count += 1,
                     }
-                    self.lru.push(Reverse((self.clock, key.clone())));
+                    self.lru.push_back(key.clone());
                     self.pending_bytes += decoded.bytes;
                     self.evict(key.kind, &key);
                     self.uploads.push_back(Upload {
@@ -477,7 +482,6 @@ impl ImageCache {
                     origin: tile.origin,
                     size: tile.size,
                 });
-                self.lru.push(Reverse((self.clock, upload.key.clone())));
             }
             match upload.key.kind {
                 Kind::Thumbnail => self.thumb_bytes += bytes,
@@ -512,29 +516,24 @@ impl ImageCache {
             let mut protected_entry = None;
             let mut oldest = None;
             let mut postponed = Vec::new();
-            while let Some(Reverse((used, key))) = self.lru.pop() {
-                let Some(image) = self.images.get(&key) else {
-                    continue;
-                };
-                if key.kind != kind {
-                    postponed.push((used, key));
+            while let Some(key) = self.lru.pop_front() {
+                if !self.images.contains_key(&key) {
                     continue;
                 }
-                if image.used != used {
+                if key.kind != kind {
+                    postponed.push(key);
                     continue;
                 }
                 if key == *protected {
-                    protected_entry = Some((used, key));
+                    protected_entry = Some(key);
                     continue;
                 }
                 oldest = Some(key);
                 break;
             }
-            for entry in postponed {
-                self.lru.push(Reverse(entry));
-            }
+            self.lru.extend(postponed);
             if let Some(entry) = protected_entry {
-                self.lru.push(Reverse(entry));
+                self.lru.push_back(entry);
             }
             if let Some(key) = oldest {
                 if let Some(image) = self.images.remove(&key) {
@@ -572,7 +571,11 @@ impl ImageCache {
         self.clock = self.clock.wrapping_add(1);
         if let Some(image) = self.images.get_mut(&key) {
             image.used = self.clock;
-            self.lru.push(Reverse((self.clock, key.clone())));
+            // Move to the back so the front stays the least recently used.
+            if self.lru.back() != Some(&key) {
+                self.lru.retain(|entry| entry != &key);
+                self.lru.push_back(key.clone());
+            }
         } else if !self.errors.contains_key(&key) {
             if self.workers_stopped {
                 self.errors
@@ -656,12 +659,10 @@ fn decode_with_budget(
         }
         LoadedPixels::Avif(image) if kind == Kind::Thumbnail => {
             let limit = 256.min(max_side);
-            let image = image::DynamicImage::ImageRgba8(loaded_avif_to_rgba(image)?);
-            LoadedPixels::Dynamic(if image.width() > limit || image.height() > limit {
-                image.thumbnail(limit, limit)
-            } else {
-                image
-            })
+            // Downscale straight from the decoded AVIF buffer; building a full
+            // RGBA DynamicImage first would allocate the whole frame twice.
+            let image = avif_thumbnail(&image, limit)?;
+            LoadedPixels::Dynamic(image::DynamicImage::ImageRgba8(image))
         }
         LoadedPixels::Avif(image) => LoadedPixels::Avif(image),
     };
@@ -733,10 +734,7 @@ fn tile_image(image: LoadedPixels, side: u32) -> VecDeque<DecodedTile> {
                                 let start = x * 4;
                                 bytes.extend_from_slice(&row[start..start + tile_width * 4]);
                             }
-                            ColorImage::from_rgba_unmultiplied(
-                                [tile_width, tile_height],
-                                &bytes,
-                            )
+                            ColorImage::from_rgba_unmultiplied([tile_width, tile_height], &bytes)
                         }
                         zenpixels::SampleLayout::RGB8 => {
                             avif_tile_pixels(&image, x, y, tile_width, tile_height)
@@ -778,13 +776,9 @@ fn avif_tile_pixels(
         match layout {
             SampleLayout::RGB8 => {
                 let start = x * 3;
-                pixels.extend(row[start..start + width * 3]
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .map(|pixel| {
-                        Color32::from_rgba_unmultiplied(pixel[0], pixel[1], pixel[2], 255)
-                    }));
+                pixels.extend(row[start..start + width * 3].as_chunks::<3>().0.iter().map(
+                    |pixel| Color32::from_rgba_unmultiplied(pixel[0], pixel[1], pixel[2], 255),
+                ));
             }
             SampleLayout::GRAY8 => {
                 pixels.extend(
@@ -795,18 +789,59 @@ fn avif_tile_pixels(
             }
             SampleLayout::GRAYA8 => {
                 let start = x * 2;
-                pixels.extend(row[start..start + width * 2]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pixel| {
-                        Color32::from_rgba_unmultiplied(pixel[0], pixel[0], pixel[0], pixel[1])
-                    }));
+                pixels.extend(row[start..start + width * 2].as_chunks::<2>().0.iter().map(
+                    |pixel| Color32::from_rgba_unmultiplied(pixel[0], pixel[0], pixel[0], pixel[1]),
+                ));
             }
             _ => panic!("unsupported AVIF layout after decode"),
         }
     }
     ColorImage::new([width, height], pixels)
+}
+
+/// Build a thumbnail of at most `limit` pixels per side directly from a
+/// decoded AVIF buffer, sampling rows and columns without materialising a
+/// full-resolution RGBA image first.
+fn avif_thumbnail(image: &zenpixels::PixelBuf, limit: u32) -> Result<image::RgbaImage, String> {
+    use zenpixels::SampleLayout;
+
+    let layout = image.format().layout();
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    // Uniform step keeps the aspect ratio, matching DynamicImage::thumbnail.
+    let step = width.max(height).div_ceil(limit as usize).max(1);
+    let out_width = width.div_ceil(step) as u32;
+    let out_height = height.div_ceil(step) as u32;
+    let mut rgba = Vec::with_capacity(out_width as usize * out_height as usize * 4);
+    let mut y = 0;
+    while y < height {
+        let row = image.row(y.try_into().expect("row fits u32"));
+        let mut x = 0;
+        while x < width {
+            match layout {
+                SampleLayout::RGBA8 => {
+                    let start = x * 4;
+                    rgba.extend_from_slice(&row[start..start + 4]);
+                }
+                SampleLayout::RGB8 => {
+                    let start = x * 3;
+                    rgba.extend_from_slice(&[row[start], row[start + 1], row[start + 2], 255]);
+                }
+                SampleLayout::GRAY8 => {
+                    let gray = row[x];
+                    rgba.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+                SampleLayout::GRAYA8 => {
+                    let start = x * 2;
+                    rgba.extend_from_slice(&[row[start], row[start], row[start], row[start + 1]]);
+                }
+                _ => return Err(format!("Unsupported AVIF pixel layout: {layout:?}")),
+            }
+            x += step;
+        }
+        y += step;
+    }
+    image::RgbaImage::from_raw(out_width, out_height, rgba)
+        .ok_or_else(|| "Invalid AVIF thumbnail data".into())
 }
 
 fn loaded_avif_to_rgba(image: zenpixels::PixelBuf) -> Result<image::RgbaImage, String> {
@@ -815,12 +850,9 @@ fn loaded_avif_to_rgba(image: zenpixels::PixelBuf) -> Result<image::RgbaImage, S
     let layout = image.format().layout();
     let dimensions = (image.width(), image.height());
     let rgba = match layout {
-        SampleLayout::RGBA8 => image
-            .into_vec::<u8>()
-            .map_err(|error| error.to_string())?,
+        SampleLayout::RGBA8 => image.into_vec::<u8>().map_err(|error| error.to_string())?,
         SampleLayout::RGB8 | SampleLayout::GRAY8 | SampleLayout::GRAYA8 => {
-            let mut rgba =
-                Vec::with_capacity(dimensions.0 as usize * dimensions.1 as usize * 4);
+            let mut rgba = Vec::with_capacity(dimensions.0 as usize * dimensions.1 as usize * 4);
             for y in 0..dimensions.1 {
                 let row = image.row(y);
                 match layout {
@@ -909,9 +941,10 @@ fn load_image(
     if kind == Kind::Full && pixels_bytes > MAX_IMAGE_BYTES as u64 {
         return Err("Image exceeds the 128 MiB full-resolution cache limit".into());
     }
-    let permit = memory.reserve(
-        usize::try_from(pixels_bytes.saturating_mul(2)).unwrap_or(DECODE_MEMORY_BYTES),
-    );
+    // Peak for this path: the decoded RGBA buffer plus the contiguous RGBA
+    // copy and tile buffers built during tiling.
+    let permit = memory
+        .reserve(usize::try_from(pixels_bytes.saturating_mul(3)).unwrap_or(DECODE_MEMORY_BYTES));
     limits
         .reserve(decoder.total_bytes())
         .map_err(|error| error.to_string())?;
@@ -974,10 +1007,8 @@ fn decode_jpeg_thumbnail(
     if let Some(scale) = scale
         && let Some((scaled_width, scaled_height)) = decoder.scaled_dimensions(scale)
     {
-        let permit = memory.reserve(
-            scaled_width.saturating_mul(scaled_height).saturating_mul(8)
-                + bytes.len(),
-        );
+        let permit = memory
+            .reserve(scaled_width.saturating_mul(scaled_height).saturating_mul(8) + bytes.len());
         let length = decoder
             .scaled_output_buffer_size(scale)
             .ok_or("JPEG thumbnail is too large")?;
@@ -1025,7 +1056,9 @@ fn decode_avif(
         return Err("AVIF file exceeds the 128 MiB input limit".into());
     }
 
-    let permit = memory.reserve(MAX_IMAGE_BYTES.saturating_mul(2) + bytes.len());
+    // Peak for this path: compressed input plus the decoded buffer, the RGBA
+    // conversion, and the tile buffers built during tiling.
+    let permit = memory.reserve(MAX_IMAGE_BYTES.saturating_mul(3) + bytes.len());
     let threads = avif_threads.reserve();
     let config = zenavif::DecoderConfig::new()
         .threads(threads.threads as u32)
@@ -1133,7 +1166,7 @@ mod tests {
                     used,
                 },
             );
-            cache.lru.push(Reverse((used, key.clone())));
+            cache.lru.push_back(key.clone());
         }
         cache.thumb_count = 2;
         cache.thumb_bytes = THUMB_BYTES + 4;
@@ -1195,14 +1228,7 @@ mod tests {
             .unwrap();
         let memory = Arc::new(MemoryBudget::new(DECODE_MEMORY_BYTES));
         let avif_threads = Arc::new(AvifThreadBudget::new());
-        let loaded = load_image(
-            &path,
-            Kind::Thumbnail,
-            1024,
-            &memory,
-            &avif_threads,
-        )
-        .unwrap();
+        let loaded = load_image(&path, Kind::Thumbnail, 1024, &memory, &avif_threads).unwrap();
         assert_eq!(loaded.original_size, [2048, 1024]);
         assert_eq!(loaded_dimensions(&loaded.image), [256, 128]);
         let decoded = decode(&path, Kind::Thumbnail, 1024).unwrap();
@@ -1215,14 +1241,7 @@ mod tests {
         image::GrayImage::from_pixel(2048, 1024, image::Luma([128]))
             .save(&gray)
             .unwrap();
-        let loaded = load_image(
-            &gray,
-            Kind::Thumbnail,
-            1024,
-            &memory,
-            &avif_threads,
-        )
-        .unwrap();
+        let loaded = load_image(&gray, Kind::Thumbnail, 1024, &memory, &avif_threads).unwrap();
         assert_eq!(loaded.original_size, [2048, 1024]);
         assert_eq!(loaded_dimensions(&loaded.image), [256, 128]);
         assert_eq!(
@@ -1330,6 +1349,31 @@ mod tests {
         let decoded = decode(&path, Kind::Thumbnail, 4096).unwrap();
         assert_eq!(decoded.original_size, [16, 8]);
         assert_eq!(decoded.tiles[0].pixels.resolution(), [16, 8]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn avif_thumbnail_downsamples_without_full_resolution_output() {
+        let root = std::env::temp_dir().join(format!("viewer-avif-thumb-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("large.avif");
+        let (width, height) = (1024_u32, 512_u32);
+        let mut encoded = Vec::new();
+        image::codecs::avif::AvifEncoder::new(&mut encoded)
+            .write_image(
+                &[0_u8; 1024 * 512 * 4],
+                width,
+                height,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        std::fs::write(&path, encoded).unwrap();
+        let decoded = decode(&path, Kind::Thumbnail, 1024).unwrap();
+        assert_eq!(decoded.original_size, [width, height]);
+        assert_eq!(decoded.sample_size, [256, 128]);
+        let tile = &decoded.tiles[0];
+        assert_eq!(tile.size, [256, 128]);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
     }

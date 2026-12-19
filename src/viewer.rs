@@ -226,35 +226,41 @@ pub(crate) fn refresh_layout_images(app: &mut ViewerApp, indices: impl IntoItera
         .filter(|index| *index < app.images.len())
         .map(|index| {
             let (size, fit, zoom) = image_scale(app, index, viewport, pixels_per_point);
-            (index, size * (zoom.scale(fit) / pixels_per_point), fit, zoom.scale(fit))
+            (
+                index,
+                size * (zoom.scale(fit) / pixels_per_point),
+                fit,
+                zoom.scale(fit),
+            )
         })
         .collect();
-    let first = indices
-        .iter()
-        .filter_map(|index| {
-            cache
-                .layout
-                .entries
-                .iter()
-                .position(|entry| entry.index == *index)
-        })
-        .min();
-    let Some(first) = first else {
-        return;
-    };
+    // Entries are built in ascending index order, so a single merge walk
+    // resolves every position instead of a linear search per image.
     let layout = std::sync::Arc::make_mut(&mut cache.layout);
-    for (index, size, fit, scale) in updates {
-        let Some(entry) = layout
-            .entries
-            .iter_mut()
-            .find(|entry| entry.index == index)
-        else {
+    let mut updates = updates.into_iter().peekable();
+    let mut first = None;
+    for (position, entry) in layout.entries.iter_mut().enumerate() {
+        while updates
+            .peek()
+            .is_some_and(|(index, ..)| *index < entry.index)
+        {
+            updates.next();
+        }
+        if updates.peek().is_none() {
+            break;
+        }
+        if updates.peek().unwrap().0 != entry.index {
             continue;
-        };
+        }
+        let (_, size, fit, scale) = updates.next().unwrap();
         entry.rect = Rect::from_min_size(entry.rect.min, size);
         entry.fit = fit;
         entry.scale = scale;
+        first.get_or_insert(position);
     }
+    let Some(first) = first else {
+        return;
+    };
     let gap = if app.config.captions { 44.0 } else { 24.0 };
     for position in first..layout.entries.len() {
         let top = if position == 0 {
@@ -264,10 +270,9 @@ pub(crate) fn refresh_layout_images(app: &mut ViewerApp, indices: impl IntoItera
         };
         layout.entries[position].rect.set_top(top);
     }
-    let width = layout
-        .entries
-        .iter()
-        .fold(viewport.x, |width, entry| width.max(entry.rect.width() + 32.0));
+    let width = layout.entries.iter().fold(viewport.x, |width, entry| {
+        width.max(entry.rect.width() + 32.0)
+    });
     let content_bottom = layout
         .entries
         .last()

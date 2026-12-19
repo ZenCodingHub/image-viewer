@@ -4,6 +4,9 @@ use std::time::SystemTime;
 use walkdir::WalkDir;
 
 pub const SCAN_BATCH_SIZE: usize = 512;
+/// Maximum number of scan batches the UI may lag behind before the scanner
+/// blocks, bounding memory use for very large folders.
+pub const SCAN_CHANNEL_CAPACITY: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct ImageFile {
@@ -111,9 +114,7 @@ pub fn scan_in_batches_until_cancelled(
     if cancelled() {
         return false;
     }
-    if (!batch.images.is_empty() || !batch.errors.is_empty())
-        && !emit(ScanEvent::Batch(batch))
-    {
+    if (!batch.images.is_empty() || !batch.errors.is_empty()) && !emit(ScanEvent::Batch(batch)) {
         return false;
     }
     if cancelled() {

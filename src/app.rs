@@ -100,9 +100,10 @@ pub struct ViewerApp {
     watcher: Option<FolderWatcher>,
     watch_pending: Option<Instant>,
     scan_generation: Arc<AtomicU64>,
-    scan_sender: mpsc::Sender<(u64, ScanEvent)>,
+    scan_sender: mpsc::SyncSender<(u64, ScanEvent)>,
     scan_receiver: mpsc::Receiver<(u64, ScanEvent)>,
     scan_thread: Option<JoinHandle<()>>,
+    retired_scan_threads: Vec<JoinHandle<()>>,
     scan_errors: Vec<String>,
     scan_selection: Option<PathBuf>,
     scan_replaced_images: bool,
@@ -142,7 +143,7 @@ impl ViewerApp {
         writer: Option<ConfigWriter>,
         config_error: Option<String>,
     ) -> Self {
-        let (scan_sender, scan_receiver) = mpsc::channel();
+        let (scan_sender, scan_receiver) = mpsc::sync_channel(filesystem::SCAN_CHANNEL_CAPACITY);
         let mut app = Self {
             config_dirty: false,
             config,
@@ -180,6 +181,7 @@ impl ViewerApp {
             scan_sender,
             scan_receiver,
             scan_thread: None,
+            retired_scan_threads: Vec::new(),
             scan_errors: Vec::new(),
             scan_selection: None,
             scan_replaced_images: false,
@@ -267,7 +269,13 @@ impl ViewerApp {
                 );
             });
         match worker {
-            Ok(worker) => self.scan_thread = Some(worker),
+            Ok(worker) => {
+                // The previous scan is cancelled by the generation bump; keep
+                // its handle so it can be joined instead of detached.
+                if let Some(previous) = self.scan_thread.replace(worker) {
+                    self.retired_scan_threads.push(previous);
+                }
+            }
             Err(error) => {
                 self.scanning = false;
                 self.status = format!("Could not start folder scan: {error}");
@@ -323,8 +331,21 @@ impl ViewerApp {
                             self.images.clear();
                             self.scan_replaced_images = true;
                         }
-                        self.images.extend(batch.images);
-                        self.sort();
+                        if self.scan_replaced_images {
+                            // Merge the sorted batch into the sorted collection
+                            // instead of re-sorting everything per batch.
+                            sorting::merge_sorted(
+                                &mut self.images,
+                                batch.images,
+                                self.config.sort,
+                                &self.manual_ranks,
+                            );
+                            self.layout_cache = None;
+                        } else {
+                            self.images = batch.images;
+                            self.sort();
+                        }
+                        self.rebuild_sidebar_folder_starts();
                         self.restore_scan_selection();
                     }
                     self.status = format!(
@@ -350,6 +371,7 @@ impl ViewerApp {
                         .retain(|path, _| present.contains(path.as_path()));
                     self.continuous_zoom
                         .retain(|path, _| present.contains(path.as_path()));
+                    self.rebuild_sidebar_folder_starts();
                     self.restore_scan_selection();
                     self.scanning = false;
                     self.status = if self.scan_errors.is_empty() {
@@ -374,6 +396,18 @@ impl ViewerApp {
         {
             self.scanning = false;
             self.status = "Folder scan failed unexpectedly".into();
+        }
+        let mut retired = 0;
+        while retired < self.retired_scan_threads.len() {
+            let finished = self.retired_scan_threads[retired].is_finished();
+            if finished {
+                let worker = self.retired_scan_threads.remove(retired);
+                if worker.join().is_err() {
+                    eprintln!("Retired folder scan thread failed");
+                }
+            } else {
+                retired += 1;
+            }
         }
         if let Some(writer) = &self.writer {
             while let Ok(error) = writer.errors.try_recv() {
@@ -706,7 +740,7 @@ pub(crate) fn test_app(ctx: &Context, paths: &[&str]) -> ViewerApp {
         .iter()
         .map(|image| (image.relative_path.clone(), [1000, 800]))
         .collect();
-    let (scan_sender, scan_receiver) = mpsc::channel();
+    let (scan_sender, scan_receiver) = mpsc::sync_channel(filesystem::SCAN_CHANNEL_CAPACITY);
     let mut app = ViewerApp {
         config_dirty: false,
         config,
@@ -744,6 +778,7 @@ pub(crate) fn test_app(ctx: &Context, paths: &[&str]) -> ViewerApp {
         scan_sender,
         scan_receiver,
         scan_thread: None,
+        retired_scan_threads: Vec::new(),
         scan_errors: Vec::new(),
         scan_selection: None,
         scan_replaced_images: false,
@@ -901,6 +936,9 @@ mod tests {
         assert!(!app.scanning);
         assert_eq!(app.images.len(), 3);
         assert!(app.status.contains("unreadable entry"));
+        // Sidebar group metadata must stay aligned with the merged images.
+        assert_eq!(app.sidebar_prefix_groups.len(), app.images.len());
+        assert_eq!(app.sidebar_folder_starts.first(), Some(&0));
     }
 
     #[test]
