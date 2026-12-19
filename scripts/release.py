@@ -80,9 +80,16 @@ def main():
 
     new_tag = f"v{major}.{minor}.{patch}"
 
+    default_message = f"Release {new_tag}"
+
     print(f"\nProposed release: {new_tag}")
     print(f"Commit: {git('rev-parse', '--short', 'HEAD')}")
-    print(f"Message: Release {new_tag}")
+
+    message = input(
+        f"\nRelease message [{default_message}]: "
+    ).strip() or default_message
+
+    print(f"Message: {message}")
 
     confirm = input("\nCreate and push this tag? [y/N]: ").strip().lower()
 
@@ -91,7 +98,7 @@ def main():
         return
 
     try:
-        git("tag", "-a", new_tag, "-m", f"Release {new_tag}")
+        git("tag", "-a", new_tag, "-m", message)
         git("push", "origin", new_tag)
     except subprocess.CalledProcessError as e:
         abort(e.output)
@@ -101,4 +108,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nRelease cancelled by user.")
+        sys.exit(1)
