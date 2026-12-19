@@ -30,10 +30,12 @@ jobs:
 
           artifact_ids=$(gh api --paginate \
             "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts?per_page=100" \
-            --jq --argjson cutoff "$cutoff" '.artifacts[]?
-              | select(.expired == false)
-              | select((.created_at | fromdateiso8601) < $cutoff)
-              | .id')
+            | jq -r --argjson cutoff "$cutoff" '
+                .artifacts[]?
+                | select(.expired == false)
+                | select((.created_at | fromdateiso8601) < $cutoff)
+                | .id
+              ')
 
           while IFS= read -r artifact_id; do
             [ -z "$artifact_id" ] && continue
