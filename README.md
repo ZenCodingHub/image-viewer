@@ -11,6 +11,11 @@ folder (or one of its first three accessible parents) if a folder is open.
 Supported formats include JPEG, PNG, WebP, GIF, BMP, TIFF and AVIF.
 Subfolder scanning and folder watching can be changed in the toolbar.
 
+Release downloads include the standalone binaries, a zipped macOS app, and
+Linux AppImages. The app bundle and AppImages include desktop icons; Linux
+desktop integration may require an AppImage integration tool. AppImages require
+FUSE and use system libraries from a compatible Linux distribution.
+
 Use the sidebar to select images and drag thumbnails within a folder group to
 set a manual order. Sorting and other preferences are saved in the platform's
 configuration directory. Manual ordering uses paths relative to the selected

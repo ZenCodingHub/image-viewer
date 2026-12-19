@@ -30,6 +30,8 @@ jobs:
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             binary: image_viewer
+            appimage_arch: x86_64
+            appimagetool_sha256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
 
           - platform: linux
             arch: arm64
@@ -37,6 +39,8 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             binary: image_viewer
+            appimage_arch: aarch64
+            appimagetool_sha256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
 
           - platform: windows
             arch: x64
@@ -89,7 +93,24 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build release
+        if: matrix.platform != 'windows'
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build Windows release with icon
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1
+          if (-not $rc) { throw "Windows resource compiler not found" }
+          $resourceScript = Join-Path $env:RUNNER_TEMP "image_viewer.rc"
+          $resource = Join-Path $env:RUNNER_TEMP "image_viewer.res"
+          Set-Content -Path $resourceScript -Encoding ascii -Value '1 ICON "imgs\\icon.ico"'
+          & $rc.FullName /nologo "/fo$resource" $resourceScript
+          if ($LASTEXITCODE -ne 0) { throw "Resource compilation failed" }
+          cargo rustc --release --locked --target ${{ matrix.target }} --bin image_viewer -- -C "link-arg=$resource"
+          if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
 
       - name: Prepare binary
         shell: bash
@@ -98,11 +119,58 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" \
             "dist/image_viewer_${{ matrix.suffix }}${{ matrix.platform == 'windows' && '.exe' || '' }}"
 
+      - name: Package Linux AppImage
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/512x512/apps
+          cp "target/${{ matrix.target }}/release/image_viewer" AppDir/usr/bin/image_viewer
+          cp imgs/icon.png AppDir/usr/share/icons/hicolor/512x512/apps/image-viewer.png
+          ln -s usr/bin/image_viewer AppDir/AppRun
+          ln -s usr/share/icons/hicolor/512x512/apps/image-viewer.png AppDir/image-viewer.png
+          ln -s image-viewer.png AppDir/.DirIcon
+          printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Image Viewer' \
+            'Exec=image_viewer' 'Icon=image-viewer' 'Categories=Graphics;Viewer;' \
+            'Terminal=false' > AppDir/image-viewer.desktop
+          curl --fail --location --retry 3 \
+            -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.appimage_arch }}.AppImage"
+          echo "${{ matrix.appimagetool_sha256 }}  appimagetool" | sha256sum --check
+          chmod +x appimagetool
+          ARCH=${{ matrix.appimage_arch }} APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool \
+            AppDir "dist/image_viewer_${{ matrix.suffix }}.AppImage"
+          "dist/image_viewer_${{ matrix.suffix }}.AppImage" --appimage-extract >/dev/null
+          cmp imgs/icon.png squashfs-root/.DirIcon
+          test -x squashfs-root/AppRun
+          grep -Fx 'Icon=image-viewer' squashfs-root/image-viewer.desktop
+
+      - name: Package macOS app
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          app="Image Viewer.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/image_viewer" "$app/Contents/MacOS/image_viewer"
+          cp imgs/icon.icns "$app/Contents/Resources/icon.icns"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Image Viewer</string>
+            <key>CFBundleIdentifier</key><string>org.imageviewer.app</string>
+            <key>CFBundleExecutable</key><string>image_viewer</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+          </dict></plist>
+          PLIST
+          plutil -lint "$app/Contents/Info.plist"
+          ditto -c -k --sequesterRsrc --keepParent "$app" \
+            "dist/image_viewer_${{ matrix.suffix }}.zip"
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: image-viewer-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist/image_viewer_${{ matrix.suffix }}${{ matrix.platform == 'windows' && '.exe' || '' }}
+          path: dist/*
           if-no-files-found: error
           retention-days: 1
 

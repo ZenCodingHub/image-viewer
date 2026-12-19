@@ -155,6 +155,15 @@ mod platform {
     use super::{PlatformStartup, StartupManager, StartupResult};
     use std::path::PathBuf;
 
+    #[cfg(target_os = "linux")]
+    fn startup_executable(appimage: Option<std::ffi::OsString>) -> StartupResult<PathBuf> {
+        match appimage {
+            Some(path) if path.is_empty() => Err("APPIMAGE path is empty".into()),
+            Some(path) => Ok(path.into()),
+            None => Ok(std::env::current_exe()?),
+        }
+    }
+
     fn startup_path() -> StartupResult<PathBuf> {
         #[cfg(target_os = "linux")]
         {
@@ -225,7 +234,11 @@ mod platform {
             let path = startup_path()?;
             let parent = path.parent().ok_or("Invalid startup path")?;
             std::fs::create_dir_all(parent)?;
-            std::fs::write(path, contents(&std::env::current_exe()?)?)?;
+            #[cfg(target_os = "linux")]
+            let exe = startup_executable(std::env::var_os("APPIMAGE"))?;
+            #[cfg(target_os = "macos")]
+            let exe = std::env::current_exe()?;
+            std::fs::write(path, contents(&exe)?)?;
             Ok(())
         }
 
@@ -234,6 +247,28 @@ mod platform {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.into()),
+            }
+
+            #[cfg(all(test, target_os = "linux"))]
+            mod tests {
+                use super::*;
+
+                #[test]
+                fn startup_uses_appimage_path_instead_of_mounted_executable() {
+                    let appimage = PathBuf::from("/home/user/My Image Viewer.AppImage");
+                    let exe = startup_executable(Some(appimage.clone().into_os_string())).unwrap();
+                    assert_eq!(exe, appimage);
+                    assert!(
+                        contents(&exe)
+                            .unwrap()
+                            .contains("Exec=\"/home/user/My Image Viewer.AppImage\"")
+                    );
+                    assert_eq!(
+                        startup_executable(None).unwrap(),
+                        std::env::current_exe().unwrap()
+                    );
+                    assert!(startup_executable(Some(std::ffi::OsString::new())).is_err());
+                }
             }
         }
     }
