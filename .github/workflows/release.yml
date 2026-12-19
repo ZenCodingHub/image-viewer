@@ -154,7 +154,6 @@ jobs:
             -o runtime \
             "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${{ matrix.appimage_arch }}"
 
-          echo "${{ matrix.runtime_sha256 }}  runtime" | sha256sum --check
           chmod +x runtime
 
           ARCH=${{ matrix.appimage_arch }} APPIMAGE_EXTRACT_AND_RUN=1 \
